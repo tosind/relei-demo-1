@@ -1,0 +1,541 @@
+/* Enhanced Presentation Styles */
+
+/* CSS Variables for theming */
+:root {
+  /* Colors */
+  --presentation-primary: #3b82f6;
+  --presentation-secondary: #1f2937;
+  --presentation-accent: #60a5fa;
+  --presentation-background: #ffffff;
+  --presentation-text: #1f2937;
+  --presentation-heading: #111827;
+  --presentation-muted: #6b7280;
+
+  /* Fonts */
+  --presentation-heading-font: "Inter", sans-serif;
+  --presentation-body-font: "Inter", sans-serif;
+
+  /* Transitions */
+  --presentation-transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  --presentation-border-radius: 0.5rem;
+  --presentation-card-shadow: 0 1px 3px rgba(0,0,0,0.12);
+  --presentation-button-shadow: 0 2px 4px rgba(59,130,246,0.1);
+}
+
+/* Animation Keyframes */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes slideInLeft {
+  from {
+    opacity: 0;
+    transform: translateX(-100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes slideInRight {
+  from {
+    opacity: 0;
+    transform: translateX(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(50px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes zoomIn {
+  from {
+    opacity: 0;
+    transform: scale(0.8);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes bounceIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.05);
+  }
+  70% {
+    transform: scale(0.9);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Animation Classes */
+.animate-fade-in {
+  animation: fadeIn 0.8s ease-out;
+}
+
+.animate-slide-in-left {
+  animation: slideInLeft 0.8s ease-out;
+}
+
+.animate-slide-in-right {
+  animation: slideInRight 0.8s ease-out;
+}
+
+.animate-slide-up {
+  animation: slideUp 0.8s ease-out;
+}
+
+.animate-zoom-in {
+  animation: zoomIn 0.8s ease-out;
+}
+
+.animate-bounce-in {
+  animation: bounceIn 1s ease-out;
+}
+
+/* Dark theme variables */
+[data-theme="dark"] {
+  --presentation-primary: #60a5fa;
+  --presentation-secondary: #e5e7eb;
+  --presentation-accent: #93c5fd;
+  --presentation-background: #111827;
+  --presentation-text: #e5e7eb;
+  --presentation-heading: #f9fafb;
+  --presentation-muted: #9ca3af;
+}
+
+/* Animation keyframes */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes slideInLeft {
+  from {
+    opacity: 0;
+    transform: translateX(-50px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes slideInRight {
+  from {
+    opacity: 0;
+    transform: translateX(50px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(30px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes zoomIn {
+  from {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes bounceIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.05);
+  }
+  70% {
+    transform: scale(0.9);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Animation classes */
+.animate-fadeIn {
+  animation: fadeIn 0.6s ease-out;
+}
+
+.animate-slideInLeft {
+  animation: slideInLeft 0.6s ease-out;
+}
+
+.animate-slideInRight {
+  animation: slideInRight 0.6s ease-out;
+}
+
+.animate-slideUp {
+  animation: slideUp 0.6s ease-out;
+}
+
+.animate-zoomIn {
+  animation: zoomIn 0.6s ease-out;
+}
+
+.animate-bounceIn {
+  animation: bounceIn 0.8s ease-out;
+}
+
+/* Fullscreen responsive styles */
+:fullscreen .presentation-element,
+:-webkit-full-screen .presentation-element,
+:-moz-full-screen .presentation-element,
+:-ms-fullscreen .presentation-element {
+  font-size: 1.5em;
+}
+
+:fullscreen h1.presentation-heading,
+:-webkit-full-screen h1.presentation-heading,
+:-moz-full-screen h1.presentation-heading,
+:-ms-fullscreen h1.presentation-heading {
+  font-size: 3em !important;
+}
+
+:fullscreen h2.presentation-heading,
+:-webkit-full-screen h2.presentation-heading,
+:-moz-full-screen h2.presentation-heading,
+:-ms-fullscreen h2.presentation-heading {
+  font-size: 2.5em !important;
+}
+
+:fullscreen h3.presentation-heading,
+:-webkit-full-screen h3.presentation-heading,
+:-moz-full-screen h3.presentation-heading,
+:-ms-fullscreen h3.presentation-heading {
+  font-size: 2em !important;
+}
+
+:fullscreen .presentation-paragraph,
+:-webkit-full-screen .presentation-paragraph,
+:-moz-full-screen .presentation-paragraph,
+:-ms-fullscreen .presentation-paragraph {
+  font-size: 1.5em !important;
+  line-height: 1.5;
+}
+
+/* Special styles for when isPresenting is true */
+[data-is-presenting="true"] .ProseMirror * {
+  font-size: 1.4em !important;
+}
+
+[data-is-presenting="true"] h1 {
+  font-size: 3em !important;
+}
+
+[data-is-presenting="true"] h2 {
+  font-size: 2.5em !important;
+}
+
+[data-is-presenting="true"] h3 {
+  font-size: 2em !important;
+}
+
+[data-is-presenting="true"] p {
+  font-size: 1.5em !important;
+  line-height: 1.6;
+}
+
+/* Base styles */
+.presentation-element {
+  transition: var(--presentation-transition);
+}
+
+/* Theme styles using CSS variables */
+.presentation-primary {
+  color: var(--presentation-primary);
+  background-color: transparent;
+  caret-color: var(--presentation-primary);
+}
+
+.presentation-secondary {
+  color: var(--presentation-secondary);
+  background-color: transparent;
+  caret-color: var(--presentation-primary);
+}
+
+.presentation-heading {
+  background: linear-gradient(
+    135deg,
+    var(--presentation-primary),
+    var(--presentation-accent)
+  );
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+  color: transparent;
+  font-family: var(--presentation-heading-font);
+  font-weight: bold;
+  caret-color: var(--presentation-primary);
+}
+
+.presentation-text {
+  color: var(--presentation-text);
+  font-family: var(--presentation-body-font);
+  caret-color: var(--presentation-primary);
+}
+
+/* Image styles */
+.presentation-image-container {
+  margin: 1rem 0;
+  text-align: center;
+}
+
+.presentation-image-wrapper {
+  display: inline-block;
+  max-width: 100%;
+}
+
+.presentation-image {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--presentation-border-radius);
+  box-shadow: var(--presentation-card-shadow);
+}
+
+.presentation-image-caption {
+  margin-top: 0.5rem;
+  color: var(--presentation-muted);
+  font-size: 0.875rem;
+}
+
+/* Heading styles */
+h1.presentation-heading {
+  font-size: 2.5em;
+  margin-bottom: 1rem;
+}
+
+h2.presentation-heading {
+  font-size: 2em;
+  margin-bottom: 0.875rem;
+}
+
+h3.presentation-heading {
+  font-size: 1.75em;
+  margin-bottom: 0.75rem;
+}
+
+h4.presentation-heading {
+  font-size: 1.5em;
+  margin-bottom: 0.625rem;
+}
+
+h5.presentation-heading {
+  font-size: 1.25em;
+  margin-bottom: 0.5rem;
+}
+
+h6.presentation-heading {
+  font-size: 1.125em;
+  margin-bottom: 0.375rem;
+}
+
+/* Paragraph styles */
+.presentation-paragraph {
+  margin-bottom: 1rem;
+  line-height: 1.6;
+  font-family: var(--presentation-body-font);
+}
+
+/* Styling for presentation slides to stand out from background */
+[data-is-presenting="true"] {
+  backdrop-filter: brightness(1.05);
+}
+
+[data-theme="dark"] [data-is-presenting="true"] {
+  backdrop-filter: brightness(1.1);
+}
+
+/* Presentation slide styling */
+.presentation-slide {
+  background-color: var(--presentation-background) !important;
+  border: 1px solid var(--presentation-accent);
+  box-shadow: var(--presentation-card-shadow);
+  color: var(--presentation-text) !important;
+  border-radius: var(--presentation-border-radius);
+  transition: var(--presentation-transition);
+}
+
+.presentation-slide:hover {
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.15);
+  transform: translateY(-2px);
+}
+
+/* Additional theme-specific slide styling */
+[data-theme="light"] [data-slide-content="true"],
+[data-theme="light"] .presentation-slide,
+.presentation-slide[style] {
+  background-color: var(--presentation-background) !important;
+}
+
+[data-theme="dark"] [data-slide-content="true"],
+[data-theme="dark"] .presentation-slide,
+[data-theme="dark"] .presentation-slide[style] {
+  background-color: var(--presentation-background) !important;
+}
+
+[data-theme="dark"] .presentation-slide {
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+
+/* Override any inline bgColor from initialContent */
+.presentation-slide[style*="background"] {
+  background-color: var(--presentation-background) !important;
+}
+
+/* Slide layout specific styles */
+.slide-hero {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  min-height: 400px;
+}
+
+.slide-content {
+  padding: 2rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.slide-image-left,
+.slide-image-right {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2rem;
+  align-items: center;
+}
+
+.slide-two-column {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2rem;
+}
+
+.slide-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+/* Responsive design */
+@media (max-width: 768px) {
+  .slide-image-left,
+  .slide-image-right,
+  .slide-two-column {
+    grid-template-columns: 1fr;
+    gap: 1rem;
+  }
+  
+  h1.presentation-heading {
+    font-size: 2em;
+  }
+  
+  h2.presentation-heading {
+    font-size: 1.5em;
+  }
+  
+  h3.presentation-heading {
+    font-size: 1.25em;
+  }
+}
+
+/* Loading states */
+.slide-loading {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+.slide-loading::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 20px;
+  height: 20px;
+  margin: -10px 0 0 -10px;
+  border: 2px solid var(--presentation-primary);
+  border-top: 2px solid transparent;
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+/* Focus states for accessibility */
+.presentation-slide:focus-within {
+  outline: 2px solid var(--presentation-primary);
+  outline-offset: 2px;
+}
+
+/* Print styles */
+@media print {
+  .presentation-slide {
+    break-inside: avoid;
+    page-break-inside: avoid;
+    margin: 0;
+    padding: 1rem;
+  }
+  
+  .presentation-heading {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+} 

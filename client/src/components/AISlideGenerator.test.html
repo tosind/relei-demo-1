@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AISlideGenerator Test</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 20px;
+            background: #f5f5f5;
+        }
+        .test-container {
+            background: white;
+            padding: 30px;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            margin-bottom: 20px;
+        }
+        .test-button {
+            background: #007bff;
+            color: white;
+            border: none;
+            padding: 12px 24px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 16px;
+            margin: 10px 5px;
+        }
+        .test-button:hover {
+            background: #0056b3;
+        }
+        .test-button:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+        }
+        .result {
+            background: #f8f9fa;
+            border: 1px solid #dee2e6;
+            border-radius: 6px;
+            padding: 15px;
+            margin: 15px 0;
+            white-space: pre-wrap;
+            font-family: monospace;
+            font-size: 14px;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+        .success {
+            border-color: #28a745;
+            background: #d4edda;
+        }
+        .error {
+            border-color: #dc3545;
+            background: #f8d7da;
+        }
+        .slide-preview {
+            border: 2px solid #007bff;
+            border-radius: 8px;
+            padding: 20px;
+            margin: 15px 0;
+            background: white;
+        }
+        .slide-preview h3 {
+            color: #007bff;
+            margin-top: 0;
+        }
+    </style>
+</head>
+<body>
+    <div class="test-container">
+        <h1>🧪 AISlideGenerator Test</h1>
+        <p>This page tests the unified AISlideGenerator functionality in the browser.</p>
+        
+        <div>
+            <button class="test-button" onclick="testBasicGeneration()">Test Basic Generation</button>
+            <button class="test-button" onclick="testThemeSelection()">Test Theme Selection</button>
+            <button class="test-button" onclick="testLayoutSelection()">Test Layout Selection</button>
+            <button class="test-button" onclick="testHTMLExport()">Test HTML Export</button>
+            <button class="test-button" onclick="clearResults()">Clear Results</button>
+        </div>
+        
+        <div id="results"></div>
+    </div>
+
+    <script type="module">
+        // Import the AISlideGenerator (this will work when the module is properly built)
+        import { AISlideGenerator } from './AISlideGenerator.js';
+        
+        // Make it globally available for testing
+        window.AISlideGenerator = AISlideGenerator;
+        
+        // Test data
+        const testStructuredContent = {
+            topic: 'Test Case Study',
+            slides: [
+                {
+                    title: 'Introduction',
+                    subtitle: 'Welcome to our presentation',
+                    body: 'This is a test introduction slide with some content to demonstrate the unified slide generator.',
+                    type: 'introduction'
+                },
+                {
+                    title: 'Challenge',
+                    body: 'The main challenge we faced was implementing a complex system with multiple requirements and constraints.',
+                    type: 'content'
+                },
+                {
+                    title: 'Solution',
+                    body: 'Our solution involved creating a unified approach that simplified the entire process.',
+                    type: 'content'
+                },
+                {
+                    title: 'Results',
+                    body: 'The results were outstanding, with significant improvements in performance and user satisfaction.',
+                    type: 'content'
+                },
+                {
+                    title: 'Conclusion',
+                    body: 'In conclusion, this unified approach proved to be the right solution for our needs.',
+                    type: 'conclusion'
+                }
+            ]
+        };
+        
+        // Test functions
+        window.testBasicGeneration = async function() {
+            addResult('🧪 Testing Basic Generation...', 'info');
+            
+            try {
+                const generator = new AISlideGenerator({
+                    useExistingImages: true,
+                    generateAI: true,
+                    optimizeImages: true
+                });
+                
+                const slides = await generator.generateFromStructuredContent(testStructuredContent);
+                
+                addResult(`✅ Generated ${slides.length} slides successfully!`, 'success');
+                addResult(`📊 Slide themes: ${slides.map(s => s.theme).join(', ')}`, 'success');
+                addResult(`📊 Slide layouts: ${slides.map(s => s.layout).join(', ')}`, 'success');
+                
+                // Show first slide preview
+                if (slides.length > 0) {
+                    const firstSlide = slides[0];
+                    addSlidePreview(firstSlide);
+                }
+                
+            } catch (error) {
+                addResult(`❌ Test failed: ${error.message}`, 'error');
+            }
+        };
+        
+        window.testThemeSelection = function() {
+            addResult('🧪 Testing Theme Selection...', 'info');
+            
+            try {
+                const generator = new AISlideGenerator();
+                const themes = generator.getThemes();
+                
+                addResult(`✅ Found ${themes.length} themes:`, 'success');
+                themes.forEach(theme => {
+                    addResult(`  - ${theme.name} (${theme.id})`, 'success');
+                });
+                
+            } catch (error) {
+                addResult(`❌ Test failed: ${error.message}`, 'error');
+            }
+        };
+        
+        window.testLayoutSelection = function() {
+            addResult('🧪 Testing Layout Selection...', 'info');
+            
+            try {
+                const generator = new AISlideGenerator();
+                const layouts = generator.getLayouts();
+                
+                addResult(`✅ Found ${layouts.length} layouts:`, 'success');
+                layouts.forEach(layout => {
+                    addResult(`  - ${layout.name} (${layout.id})`, 'success');
+                });
+                
+            } catch (error) {
+                addResult(`❌ Test failed: ${error.message}`, 'error');
+            }
+        };
+        
+        window.testHTMLExport = async function() {
+            addResult('🧪 Testing HTML Export...', 'info');
+            
+            try {
+                const generator = new AISlideGenerator();
+                const slides = await generator.generateFromStructuredContent(testStructuredContent);
+                const html = generator.exportSlides(slides, 'html');
+                
+                addResult(`✅ HTML export successful (${html.length} characters)`, 'success');
+                addResult(`📄 HTML preview: ${html.substring(0, 200)}...`, 'success');
+                
+            } catch (error) {
+                addResult(`❌ Test failed: ${error.message}`, 'error');
+            }
+        };
+        
+        window.clearResults = function() {
+            document.getElementById('results').innerHTML = '';
+        };
+        
+        function addResult(message, type = 'info') {
+            const resultsDiv = document.getElementById('results');
+            const resultDiv = document.createElement('div');
+            resultDiv.className = `result ${type}`;
+            resultDiv.textContent = `${new Date().toLocaleTimeString()}: ${message}`;
+            resultsDiv.appendChild(resultDiv);
+            resultsDiv.scrollTop = resultsDiv.scrollHeight;
+        }
+        
+        function addSlidePreview(slide) {
+            const resultsDiv = document.getElementById('results');
+            const previewDiv = document.createElement('div');
+            previewDiv.className = 'slide-preview';
+            previewDiv.innerHTML = `
+                <h3>Slide Preview: ${slide.title}</h3>
+                <p><strong>Layout:</strong> ${slide.layout}</p>
+                <p><strong>Theme:</strong> ${slide.theme}</p>
+                <p><strong>Content:</strong> ${Array.isArray(slide.content) ? slide.content.join(' ') : slide.content}</p>
+                <p><strong>Images:</strong> ${slide.images ? slide.images.length : 0}</p>
+            `;
+            resultsDiv.appendChild(previewDiv);
+        }
+        
+        // Auto-run basic test on load
+        setTimeout(() => {
+            addResult('🚀 AISlideGenerator loaded successfully!', 'success');
+        }, 1000);
+    </script>
+</body>
+</html> 

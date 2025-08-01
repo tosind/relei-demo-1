@@ -1,0 +1,2750 @@
+import type { Express } from "express";
+import { createServer, type Server } from "http";
+import { storage } from "./storage";
+import { insertCaseStudySchema, insertUploadedFileSchema, uploadedFiles, extractedImages } from "@shared/schema";
+import { db } from "./db";
+import { eq, isNull, inArray } from "drizzle-orm";
+import { generateCaseStudySuggestions, enhanceContent, generateSectionOutline, rewriteContent, suggestCTAs, generateSlideContent, generateAISummary } from "./ai";
+import { aiContentRoutes } from "./ai-content-routes";
+import { exportToPowerPoint, exportToPDF, exportToMarkdown, exportToImageZip } from "./export";
+import { processDocument, generateCaseStudyFromText, analyzeDocumentContent, type DocumentProcessingResult, type CaseStudyStructure } from "./document-processor";
+import { EnhancedCaseStudyGenerator } from "./enhanced-case-study-generator";
+import multer from "multer";
+import path from "path";
+import fs from "fs";
+import mammoth from "mammoth";
+
+// Configure multer for file uploads
+const storage_multer = multer.diskStorage({
+  destination: (req, file, cb) => {
+    const uploadDir = path.join(process.cwd(), 'uploads');
+    if (!fs.existsSync(uploadDir)) {
+      fs.mkdirSync(uploadDir, { recursive: true });
+    }
+    cb(null, uploadDir);
+  },
+  filename: (req, file, cb) => {
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+    cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
+  }
+});
+
+const upload = multer({ 
+  storage: storage_multer,
+  limits: {
+    fileSize: 200 * 1024 * 1024 // 200MB limit
+  },
+  fileFilter: (req, file, cb) => {
+    const allowedTypes = /\.(pdf|ppt|pptx|doc|docx|txt|jpg|jpeg|png)$/i;
+    if (allowedTypes.test(file.originalname)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only PDF, PPT, DOC, TXT, and image files are allowed'));
+    }
+  }
+});
+
+// Content extraction utility function
+async function extractContentFromFile(filePath: string, mimeType: string): Promise<string | null> {
+  try {
+    switch (mimeType) {
+      case 'application/pdf':
+        try {
+          // Dynamic import to avoid startup issues
+          const pdfParse = (await import('pdf-parse')).default;
+          const pdfBuffer = fs.readFileSync(filePath);
+          const pdfData = await pdfParse(pdfBuffer);
+          return pdfData.text;
+        } catch (pdfError) {
+          console.error('PDF parsing error:', pdfError);
+          return `[PDF content could not be extracted from file: ${path.basename(filePath)}]`;
+        } finally {
+          console.log('PDF processing completed');
+        }
+        
+      case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
+        const docxResult = await mammoth.extractRawText({ path: filePath });
+        return docxResult.value;
+        
+      case 'application/msword':
+        // For .doc files, mammoth can still try to extract
+        const docResult = await mammoth.extractRawText({ path: filePath });
+        return docResult.value;
+        
+      case 'application/vnd.openxmlformats-officedocument.presentationml.presentation':
+      case 'application/vnd.ms-powerpoint':
+        // PowerPoint files - use document processor
+        try {
+          const processingResult = await processDocument(filePath, path.basename(filePath), mimeType);
+          return processingResult.text;
+        } catch (pptxError) {
+          console.error('PowerPoint parsing error:', pptxError);
+          return `[PowerPoint content could not be extracted from file: ${path.basename(filePath)}]`;
+        } finally {
+          console.log('PowerPoint processing completed');
+        }
+        
+      case 'text/plain':
+        return fs.readFileSync(filePath, 'utf-8');
+        
+      default:
+        // For unsupported file types, return filename as content reference
+        return `[Content from file: ${path.basename(filePath)} - ${mimeType}]`;
+    }
+  } catch (error) {
+    console.error('Content extraction error for', filePath, ':', error);
+    return `[Could not extract content from: ${path.basename(filePath)}]`;
+  } finally {
+    console.log('Content extraction completed');
+  }
+}
+
+export async function registerRoutes(app: Express): Promise<Server> {
+  try {
+    // Get all case studies (lightweight summary for homepage)
+  app.get("/api/case-studies", async (req, res) => {
+    try {
+      const limit = parseInt(req.query.limit as string) || 50;
+      const offset = parseInt(req.query.offset as string) || 0;
+      const includeContent = req.query.includeContent === 'true';
+      
+      if (includeContent) {
+        // Full content for individual pages
+        const caseStudies = await storage.getAllCaseStudies();
+        res.json(caseStudies);
+      } else {
+        // Lightweight summary for homepage performance
+        const caseStudies = await storage.getAllCaseStudies();
+        const lightweightCaseStudies = caseStudies
+          .slice(offset, offset + limit)
+          .map(cs => ({
+            id: cs.id,
+            title: cs.title,
+            author: cs.author,
+            company: cs.company,
+            date: cs.date,
+            tags: cs.tags,
+            category: cs.category,
+            lastModified: cs.lastModified,
+            isArchived: cs.isArchived,
+            // Create preview from content - handle block-based structure
+            preview: (() => {
+              if (!cs.content) return 'No preview available';
+              
+              try {
+                if (typeof cs.content === 'string') {
+                  return cs.content.substring(0, 150) + (cs.content.length > 150 ? '...' : '');
+                }
+                
+                // Handle sections with block-based content
+                if ((cs.content as any)?.sections) {
+                  for (const section of (cs.content as any).sections) {
+                    if (section.content) {
+                      // Try to parse JSON block content
+                      if (typeof section.content === 'string') {
+                        try {
+                          const blocks = JSON.parse(section.content);
+                          if (Array.isArray(blocks)) {
+                            // Find first meaningful text block
+                            for (const block of blocks) {
+                              if (block.type === 'text' && block.content && 
+                                  typeof block.content === 'string' && 
+                                  block.content.length > 15 &&
+                                  !block.content.includes('.pdf') &&
+                                  !block.content.includes('.pptx') &&
+                                  !block.content.startsWith('[') &&
+                                  !block.content.startsWith('(')) {
+                                return block.content.substring(0, 150) + (block.content.length > 150 ? '...' : '');
+                              }
+                            }
+                          }
+                        } catch {
+                          // If parsing fails, use as plain text if meaningful
+                          if (section.content.length > 15 && 
+                              !section.content.includes('.pdf') && 
+                              !section.content.includes('.pptx')) {
+                            return section.content.substring(0, 150) + (section.content.length > 150 ? '...' : '');
+                          }
+                        } finally {
+                          // JSON parsing attempt completed
+                        }
+                      }
+                    }
+                  }
+                }
+                
+                return 'Professional case study with comprehensive analysis and strategic insights';
+              } catch {
+                return 'Detailed case study documentation and analysis';
+              } finally {
+                // Description generation completed
+              }
+            })()
+          }));
+        
+        res.json(lightweightCaseStudies);
+      }
+    } catch (error) {
+      console.error('Error fetching case studies:', error);
+      res.status(500).json({ message: "Failed to fetch case studies" });
+    } finally {
+      console.log("Case studies fetch completed");
+    }
+  });
+
+  // Get single case study
+  app.get("/api/case-studies/:id", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const caseStudy = await storage.getCaseStudy(id);
+      
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+      
+      res.json(caseStudy);
+    } catch (error) {
+      res.status(500).json({ message: "Failed to fetch case study" });
+    } finally {
+      console.log("Single case study fetch completed");
+    }
+  });
+
+  // Create new case study
+  app.post("/api/case-studies", async (req, res) => {
+    try {
+      const validatedData = insertCaseStudySchema.parse(req.body);
+      const caseStudy = await storage.createCaseStudy(validatedData);
+      res.status(201).json(caseStudy);
+    } catch (error) {
+      res.status(400).json({ message: "Invalid case study data" });
+    } finally {
+      console.log("Case study creation completed");
+    }
+  });
+
+  // Update case study
+  app.patch("/api/case-studies/:id", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const updates = req.body;
+      const caseStudy = await storage.updateCaseStudy(id, updates);
+      
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+      
+      res.json(caseStudy);
+    } catch (error) {
+      res.status(500).json({ message: "Failed to update case study" });
+    } finally {
+      console.log("Case study update completed");
+    }
+  });
+
+  // Generate dynamic AI suggestions
+  app.post("/api/ai/dynamic-suggestions", async (req, res) => {
+    try {
+      const { content, section, caseStudyId, userNotes } = req.body;
+      
+      if (!content || content.trim().length < 50) {
+        return res.json({ 
+          suggestions: ["🔧 0-1 product development", "🏗️ Building in-house capabilities", "🎯 Finding product-market fit", "🔧 Building a new brand identity"]
+        });
+      }
+
+      // Use OpenAI to generate contextual suggestions
+      const { OpenAI } = await import('openai');
+      const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+      const response = await openai.chat.completions.create({
+        model: "gpt-4o", // the newest OpenAI model is "gpt-4o" which was released May 13, 2024. do not change this unless explicitly requested by the user
+        messages: [{
+          role: "user",
+          content: `Based on the following case study content and section, generate 4-6 relevant topic suggestions that would help refine the story. Each suggestion should be 2-4 words with an appropriate emoji prefix.
+
+Section: ${section}
+Content: ${content.substring(0, 1000)}
+User Notes: ${userNotes || 'None'}
+
+Format as JSON array of strings like: ["🔧 0-1 product development", "🏗️ Building capabilities", "🎯 Market positioning"]
+
+Focus on actionable business themes, technical challenges, strategic initiatives, or process improvements relevant to the content.`
+        }],
+        response_format: { type: "json_object" },
+        max_tokens: 300,
+        temperature: 0.5
+      });
+
+      const result = JSON.parse(response.choices[0].message.content || '{}');
+      const suggestions = result.suggestions || result.topics || [];
+      
+      res.json({ 
+        suggestions: suggestions.length > 0 ? suggestions : ["🔧 0-1 product development", "🏗️ Building in-house capabilities", "🎯 Finding product-market fit", "🔧 Building a new brand identity"]
+      });
+    } catch (error) {
+      console.error('Dynamic suggestions error:', error);
+      res.json({ 
+        suggestions: ["🔧 0-1 product development", "🏗️ Building in-house capabilities", "🎯 Finding product-market fit", "🔧 Building a new brand identity"]
+      });
+    } finally {
+      console.log('Dynamic suggestions generation completed');
+    }
+  });
+
+  // Apply AI suggestions to enhance content
+  app.post("/api/ai/apply-suggestions", async (req, res) => {
+    try {
+      const { userNotes, content, suggestions, section, caseStudyId } = req.body;
+      
+      if (!userNotes?.trim()) {
+        return res.json({ enhancedContent: userNotes || "" });
+      }
+
+      // Use OpenAI to enhance the user's notes with context
+      const { OpenAI } = await import('openai');
+      const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+      const response = await openai.chat.completions.create({
+        model: "gpt-4o", // the newest OpenAI model is "gpt-4o" which was released May 13, 2024. do not change this unless explicitly requested by the user
+        messages: [{
+          role: "user",
+          content: `Enhance the following user notes for a case study section. Make the content more professional, specific, and compelling while maintaining the original intent and tone.
+
+Section: ${section}
+User Notes: ${userNotes}
+Available Context Suggestions: ${suggestions?.join(', ') || 'None'}
+Existing Content Context: ${content ? content.substring(0, 500) : 'None'}
+
+Instructions:
+- Keep the enhanced content concise and focused
+- Add specific details where appropriate
+- Maintain professional business language
+- Ensure the content fits well within the "${section}" section
+- Don't exceed 200 words
+- Return only the enhanced text, no additional formatting or explanations`
+        }],
+        max_tokens: 300,
+        temperature: 0.4
+      });
+
+      const enhancedContent = response.choices[0].message.content?.trim() || userNotes;
+      
+      res.json({ enhancedContent });
+    } catch (error) {
+      console.error('Apply suggestions error:', error);
+      res.json({ enhancedContent: userNotes });
+    } finally {
+      console.log('Apply suggestions completed');
+    }
+  });
+
+  // Generate AI topic tags from content
+  app.post("/api/ai/generate-topic-tags", async (req, res) => {
+    try {
+      const { content, caseStudyId } = req.body;
+      
+      if (!content || content.trim().length < 50) {
+        return res.json({ 
+          tags: ["0-1 product development", "Building in-house capabilities", "Finding product-market fit", "Building a new brand identity"]
+        });
+      }
+
+      // Use OpenAI to generate relevant topic tags
+      const { OpenAI } = await import('openai');
+      const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+      const response = await openai.chat.completions.create({
+        model: "gpt-4o", // the newest OpenAI model is "gpt-4o" which was released May 13, 2024. do not change this unless explicitly requested by the user
+        messages: [{
+          role: "user",
+          content: `Based on the following case study content, generate 4-6 relevant topic tags that describe the main themes and focus areas. Return only a JSON array of strings, each tag should be 2-5 words and business-focused.
+
+Content: ${content.substring(0, 1500)}
+
+Example format: ["Digital transformation", "Customer experience redesign", "Market expansion strategy"]`
+        }],
+        response_format: { type: "json_object" },
+        max_tokens: 200,
+        temperature: 0.3
+      });
+
+      const result = JSON.parse(response.choices[0].message.content || '{}');
+      const tags = result.tags || result.topics || [];
+      
+      res.json({ 
+        tags: tags.length > 0 ? tags : ["0-1 product development", "Building in-house capabilities", "Finding product-market fit"]
+      });
+    } catch (error) {
+      console.error('AI tag generation error:', error);
+      res.json({ 
+        tags: ["0-1 product development", "Building in-house capabilities", "Finding product-market fit", "Building a new brand identity"]
+      });
+    } finally {
+      console.log('AI tag generation completed');
+    }
+  });
+
+  // Delete case study
+  app.delete("/api/case-studies/:id", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      
+      if (isNaN(id)) {
+        console.error(`❌ Invalid case study ID: ${req.params.id}`);
+        return res.status(400).json({ message: "Invalid case study ID" });
+      }
+      
+      console.log(`🗑️ Attempting to delete case study ${id}`);
+      const deleted = await storage.deleteCaseStudy(id);
+      
+      if (!deleted) {
+        console.log(`❌ Case study ${id} not found for deletion`);
+        return res.status(404).json({ message: "Case study not found" });
+      }
+      
+      console.log(`✅ Successfully deleted case study ${id}`);
+      res.status(204).send();
+    } catch (error) {
+      console.error(`❌ Failed to delete case study ${req.params.id}:`, error);
+      res.status(500).json({ 
+        message: "Failed to delete case study",
+        error: error instanceof Error ? error.message : String(error)
+      });
+    } finally {
+      console.log("Case study deletion completed");
+    }
+  });
+
+  // Archive case study
+  app.patch("/api/case-studies/:id/archive", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const caseStudy = await storage.archiveCaseStudy(id);
+      
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+      
+      res.json(caseStudy);
+    } catch (error) {
+      res.status(500).json({ message: "Failed to archive case study" });
+    } finally {
+      console.log("Case study archive completed");
+    }
+  });
+
+  // Duplicate case study
+  app.post("/api/case-studies/:id/duplicate", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const originalCaseStudy = await storage.getCaseStudy(id);
+      
+      if (!originalCaseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+      
+      // Create a duplicate with updated title
+      const { id: _, lastModified: __, ...duplicateData } = originalCaseStudy;
+      const updatedDuplicateData = {
+        ...duplicateData,
+        title: `${originalCaseStudy.title} (Copy)`
+      };
+      
+      const newCaseStudy = await storage.createCaseStudy(updatedDuplicateData);
+      res.json(newCaseStudy);
+    } catch (error) {
+      console.error('Error duplicating case study:', error);
+      res.status(500).json({ message: "Failed to duplicate case study" });
+    } finally {
+      console.log("Case study duplication completed");
+    }
+  });
+
+  // Generate PowerPoint slides with advanced AI
+  app.post("/api/case-studies/:id/generate-slides", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const { useAdvanced = true } = req.body;
+      
+      const caseStudy = await storage.getCaseStudy(id);
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+
+      // Get source files for the case study to extract content
+      const sourceFiles = await storage.getUploadedFilesByCaseStudy(id);
+      console.log(`📁 Found ${sourceFiles.length} source files for case study`);
+
+      // Get extracted images for the case study
+      const extractedImages = await storage.getExtractedImagesByCaseStudy(id);
+      console.log(`🖼️ Found ${extractedImages.length} extracted images for slide generation`);
+
+      let pptxBuffer;
+      let slideCount;
+      let generatedSlides;
+
+      if (useAdvanced && process.env.TOGETHER_API_KEY) {
+        // Use advanced AI-powered slide generation
+        const { AdvancedSlideGenerator } = await import('./advanced-slide-generator');
+        const generator = new AdvancedSlideGenerator();
+        
+        // Include source file content in the case study data
+        const enrichedCaseStudy = {
+          ...caseStudy,
+          sourceContent: sourceFiles.map(file => ({
+            fileName: file.originalName,
+            content: file.extractedContent || ''
+          }))
+        };
+        
+        const { slides, metadata } = await generator.generateAdvancedSlidesDeck(
+          enrichedCaseStudy,
+          extractedImages
+        );
+        
+        // Export to PowerPoint
+        pptxBuffer = await generator.exportToPowerPoint(slides, {
+          title: caseStudy.title,
+          ...metadata
+        });
+        
+        slideCount = slides.length;
+        generatedSlides = slides;
+        console.log(`✅ Generated advanced slide deck with ${slideCount} slides including ${extractedImages.length} images`);
+      } else {
+        // Fallback to basic slide generation
+        const slideContent = await generateSlideContent(caseStudy.content, caseStudy.title);
+        
+        // Create PowerPoint presentation
+        pptxBuffer = await exportToPowerPoint({
+          ...caseStudy,
+          slideContent: slideContent.slides
+        });
+        
+        slideCount = slideContent.slides.length;
+        generatedSlides = slideContent.slides;
+        console.log(`✅ Generated basic slide deck with ${slideCount} slides`);
+      }
+      
+      // Save to file system
+      const filename = `case-study-slides-${id}-${Date.now()}.pptx`;
+      const filepath = path.join(process.cwd(), 'uploads', filename);
+      fs.writeFileSync(filepath, pptxBuffer);
+      
+      res.json({ 
+        message: "Case study slides generated successfully",
+        downloadUrl: `/uploads/${filename}`,
+        slideCount: slideCount,
+        hasImages: extractedImages.length > 0,
+        generationType: useAdvanced ? 'advanced-ai' : 'basic',
+        slides: generatedSlides // Return the slides for UI display
+      });
+    } catch (error) {
+      console.error('Error generating slides:', error);
+      res.status(500).json({ message: "Failed to generate slides" });
+    } finally {
+      console.log("Slide generation completed");
+    }
+  });
+
+  // Export case study
+  app.post("/api/case-studies/:id/export", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const { format } = req.body;
+      
+      const caseStudy = await storage.getCaseStudy(id);
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+
+      // Simulate export processing
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      
+      res.json({ 
+        message: `Case study exported successfully as ${format}`,
+        downloadUrl: `/exports/${caseStudy.id}.${format}`,
+        format 
+      });
+    } catch (error) {
+      res.status(500).json({ message: "Failed to export case study" });
+    } finally {
+      console.log("Export completed");
+    }
+  });
+
+  // Generate AI-powered project summary
+  app.post("/api/case-studies/:id/generate-summary", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      
+      const caseStudy = await storage.getCaseStudy(id);
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+
+      // Get uploaded files for context
+      const uploadedFiles = await storage.getUploadedFilesByCaseStudy(id);
+      
+      // Combine content from uploaded files and case study
+      let fullContent = '';
+      
+      // Add uploaded file content
+      if (uploadedFiles.length > 0) {
+        fullContent += 'Source Documents:\n';
+        for (const file of uploadedFiles) {
+          if (file.extractedContent) {
+            fullContent += `\nFrom ${file.originalName}:\n${file.extractedContent.substring(0, 3000)}\n`;
+          }
+        }
+      }
+      
+      // Add case study content
+      if (caseStudy.content) {
+        fullContent += '\n\nCase Study Content:\n';
+        if (typeof caseStudy.content === 'string') {
+          fullContent += caseStudy.content.substring(0, 3000);
+        } else if (typeof caseStudy.content === 'object' && 'sections' in caseStudy.content) {
+          const sections = caseStudy.content.sections;
+          sections.slice(0, 3).forEach((section: any) => {
+            if (section.title) fullContent += `\n${section.title}:\n`;
+            if (section.content) fullContent += `${section.content.substring(0, 500)}\n`;
+          });
+        }
+      }
+      
+      // Generate summary using OpenAI
+      const summary = await generateAISummary({
+        title: caseStudy.title,
+        company: caseStudy.company || 'Company',
+        content: fullContent
+      });
+      
+      res.json({ summary });
+    } catch (error) {
+      console.error("AI summary generation error:", error);
+      res.status(500).json({ message: "Failed to generate AI summary" });
+    } finally {
+      console.log("AI summary generation completed");
+    }
+  });
+
+  // AI-powered content suggestions
+  app.post("/api/ai/suggestions", async (req, res) => {
+    try {
+      const { title, company, industry, currentContent, sectionType } = req.body;
+      
+      if (!title || !company || !sectionType) {
+        return res.status(400).json({ message: "Title, company, and sectionType are required" });
+      }
+
+      const suggestions = await generateCaseStudySuggestions({
+        title,
+        company,
+        industry,
+        currentContent,
+        sectionType
+      });
+      
+      res.json(suggestions);
+    } catch (error) {
+      console.error("AI suggestions error:", error);
+      res.status(500).json({ message: "Failed to generate suggestions" });
+    } finally {
+      console.log("AI suggestions generation completed");
+    }
+  });
+
+  // AI content enhancement
+  app.post("/api/ai/enhance", async (req, res) => {
+    try {
+      const { content, title, company, sectionType } = req.body;
+      
+      if (!content || !title || !company || !sectionType) {
+        return res.status(400).json({ message: "Content, title, company, and sectionType are required" });
+      }
+
+      const enhanced = await enhanceContent(content, {
+        title,
+        company,
+        sectionType
+      });
+      
+      res.json(enhanced);
+    } catch (error) {
+      console.error("AI enhance error:", error);
+      res.status(500).json({ message: "Failed to enhance content" });
+    } finally {
+      console.log("AI enhance completed");
+    }
+  });
+
+  // AI section outline generation
+  app.post("/api/ai/outline", async (req, res) => {
+    try {
+      const { title, company, industry } = req.body;
+      
+      if (!title || !company) {
+        return res.status(400).json({ message: "Title and company are required" });
+      }
+
+      const outline = await generateSectionOutline({
+        title,
+        company,
+        industry
+      });
+      
+      res.json(outline);
+    } catch (error) {
+      console.error("AI outline error:", error);
+      res.status(500).json({ message: "Failed to generate outline" });
+    } finally {
+      console.log("AI outline generation completed");
+    }
+  });
+
+  // AI content rewriting
+  app.post("/api/ai/rewrite", async (req, res) => {
+    try {
+      const { content, options } = req.body;
+      
+      if (!content || !options || !options.context) {
+        return res.status(400).json({ message: "Content and options with context are required" });
+      }
+
+      const rewritten = await rewriteContent(content, options);
+      
+      res.json(rewritten);
+    } catch (error) {
+      console.error("AI rewrite error:", error);
+      res.status(500).json({ message: "Failed to rewrite content" });
+    } finally {
+      console.log("AI rewrite completed");
+    }
+  });
+
+  // AI CTA suggestions
+  app.post("/api/ai/ctas", async (req, res) => {
+    try {
+      const { context } = req.body;
+      
+      if (!context || !context.title || !context.company) {
+        return res.status(400).json({ message: "Context with title and company are required" });
+      }
+
+      const ctas = await suggestCTAs(context);
+      
+      res.json(ctas);
+    } catch (error) {
+      console.error("AI CTA error:", error);
+      res.status(500).json({ message: "Failed to generate CTAs" });
+    } finally {
+      console.log("AI CTA generation completed");
+    }
+  });
+
+  // Enhanced export with real functionality
+  app.post("/api/export/:id/:format", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const format = req.params.format as "pptx" | "pdf" | "md" | "zip";
+      
+      const caseStudy = await storage.getCaseStudy(id);
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+
+      let buffer: Buffer | string;
+      let contentType: string;
+      let filename: string;
+
+      switch (format) {
+        case "pptx":
+          buffer = await exportToPowerPoint(caseStudy);
+          contentType = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+          filename = `${caseStudy.title.replace(/[^a-zA-Z0-9]/g, '_')}.pptx`;
+          break;
+        case "pdf":
+          buffer = await exportToPDF(caseStudy);
+          contentType = "application/pdf";
+          filename = `${caseStudy.title.replace(/[^a-zA-Z0-9]/g, '_')}.pdf`;
+          break;
+        case "md":
+          buffer = await exportToMarkdown(caseStudy);
+          contentType = "text/markdown";
+          filename = `${caseStudy.title.replace(/[^a-zA-Z0-9]/g, '_')}.md`;
+          break;
+        case "zip":
+          buffer = await exportToImageZip(caseStudy);
+          contentType = "application/zip";
+          filename = `${caseStudy.title.replace(/[^a-zA-Z0-9]/g, '_')}_images.zip`;
+          break;
+        default:
+          return res.status(400).json({ message: "Unsupported export format" });
+      }
+
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      
+      if (typeof buffer === "string") {
+        res.send(buffer);
+      } else {
+        res.send(buffer);
+      }
+    } catch (error) {
+      console.error("Export error:", error);
+      res.status(500).json({ message: "Failed to export case study" });
+    } finally {
+      console.log("Export processing completed");
+    }
+  });
+
+  // File upload routes
+  app.get("/api/uploads", async (req, res) => {
+    try {
+      const caseStudyId = req.query.caseStudyId ? parseInt(req.query.caseStudyId as string) : null;
+      
+      let files;
+      if (caseStudyId) {
+        // Get files for specific case study
+        files = await storage.getUploadedFilesByCaseStudy(caseStudyId);
+      } else {
+        // Get all files for documents page
+        files = await db.select().from(uploadedFiles).orderBy(uploadedFiles.uploadedAt);
+        files = files.reverse(); // Most recent first
+      }
+      
+      res.json(files);
+    } catch (error) {
+      console.error('Error fetching uploads:', error);
+      res.status(500).json({ message: "Failed to fetch uploaded files" });
+    } finally {
+      console.log("Upload fetch completed");
+    }
+  });
+
+  // Delete uploaded file
+  app.delete("/api/uploads/:id", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const file = await storage.getUploadedFile(id);
+      
+      if (!file) {
+        return res.status(404).json({ message: "File not found" });
+      }
+
+      // Delete file from filesystem
+      try {
+        const fs = require('fs');
+        if (fs.existsSync(file.filePath)) {
+          fs.unlinkSync(file.filePath);
+        }
+      } catch (fsError) {
+        console.error('Error deleting file from filesystem:', fsError);
+      } finally {
+        console.log("Filesystem deletion attempt completed");
+      }
+
+      // Delete from database
+      await db.delete(uploadedFiles).where(eq(uploadedFiles.id, id));
+      
+      // Delete associated extracted images
+      await db.delete(extractedImages).where(eq(extractedImages.fileId, id));
+
+      res.json({ message: "File deleted successfully" });
+    } catch (error) {
+      console.error('Error deleting file:', error);
+      res.status(500).json({ message: "Failed to delete file" });
+    } finally {
+      console.log("File deletion completed");
+    }
+  });
+
+  // Associate file with case study
+  app.put("/api/uploads/:id/associate", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const { caseStudyId } = req.body;
+      
+      const file = await storage.getUploadedFile(id);
+      if (!file) {
+        return res.status(404).json({ message: "File not found" });
+      }
+
+      // Update file association
+      await storage.updateUploadedFile(id, { caseStudyId });
+      
+      // Also update extracted images association
+      await db.update(extractedImages)
+        .set({ caseStudyId })
+        .where(eq(extractedImages.fileId, id));
+
+      res.json({ message: "File associated successfully" });
+    } catch (error) {
+      console.error('Error associating file:', error);
+      res.status(500).json({ message: "Failed to associate file" });
+    } finally {
+      console.log("File association completed");
+    }
+  });
+
+  app.post("/api/uploads", upload.array('files', 10), async (req, res) => {
+    const startTime = Date.now();
+    console.log('📁 Upload request started');
+    
+    try {
+      if (!req.files || !Array.isArray(req.files)) {
+        return res.status(400).json({ message: "No files uploaded" });
+      }
+
+      const uploadedFiles = [];
+      console.log(`📂 Processing ${req.files.length} files`);
+      
+      // Debug: Check file types being uploaded
+      const fileTypes = req.files.map(f => ({
+        name: f.originalname,
+        type: f.mimetype,
+        ext: path.extname(f.originalname).toLowerCase()
+      }));
+      console.log('📋 File types being processed:', fileTypes);
+      
+      for (const file of req.files) {
+        let extractedContent: string | null = null;
+        let extractedImages: any[] = [];
+        let processingResult: any = null;
+        
+        try {
+          // Skip primary processing for PPTX files - let advanced processor handle them
+          const fileExtension = path.extname(file.originalname).toLowerCase();
+          if (fileExtension === '.pptx') {
+            console.log(`⏭️ Skipping primary processing for PPTX file: ${file.originalname} (Advanced processor will handle this)`);
+            extractedContent = `PPTX file ready for advanced processing: ${file.originalname}`;
+          } else {
+            // Process document text for non-PPTX files
+            processingResult = await processDocument(file.path, file.originalname, file.mimetype);
+            extractedContent = processingResult.text;
+            
+            // Final corruption check before storing - BLOCK ALL CORRUPTED CONTENT
+            if (extractedContent && isContentCorrupted(extractedContent)) {
+              console.log(`🚫 BLOCKING corrupted content for ${file.originalname}`);
+              extractedContent = null; // Set to null to trigger fallback in case study generation
+            }
+          }
+          
+          console.log(`✅ Document processing successful for ${file.originalname}:`);
+          console.log(`   Text extracted: ${extractedContent?.length || 0} characters`);
+          
+          // Skip image extraction during upload to speed up response
+          // Images are already being extracted and stored in the database separately
+          console.log(`⏭️ Deferring image extraction for faster response`);
+          
+        } catch (processingError) {
+          console.log('Document processing failed for:', file.originalname, processingError);
+          // Check if it's a PPTX file that should be handled by advanced processor
+          const fileExtension = path.extname(file.originalname).toLowerCase();
+          if (fileExtension === '.pptx') {
+            extractedContent = `PPTX file ready for advanced processing: ${file.originalname}`;
+          } else {
+            extractedContent = `File "${file.originalname}" was uploaded successfully.
+
+Content extraction is available - try generating a case study to see the extracted content.
+
+File details:
+- Name: ${file.originalname}
+- Size: ${(file.size / 1024).toFixed(2)} KB
+- Type: ${file.mimetype}`;
+          }
+        } finally {
+          console.log("Document processing completed");
+        }
+        
+        const fileData = {
+          fileName: file.filename,
+          originalName: file.originalname,
+          fileSize: file.size.toString(),
+          fileType: file.mimetype,
+          filePath: file.path,
+          extractedContent: extractedContent || null,
+          caseStudyId: undefined, // Will be set when associating with case study
+          metadata: {
+            encoding: file.encoding,
+            destination: file.destination,
+            contentExtracted: !!extractedContent,
+            extractionTime: new Date().toISOString(),
+            imagesExtracted: extractedImages.length,
+            processingMethod: processingResult?.extraction_method || 'fallback',
+            ...(processingResult?.content?.metadata && {
+              fileTypeDetected: processingResult.content.metadata.file_type,
+              pageCount: processingResult.content.metadata.page_count,
+              slideCount: processingResult.content.metadata.slide_count
+            })
+          }
+        };
+
+        const savedFile = await storage.createUploadedFile(fileData);
+        
+        // Store file info for async image extraction
+        const fileInfoForAsync = {
+          path: file.path,
+          mimetype: file.mimetype,
+          originalname: file.originalname,
+          fileId: savedFile.id
+        };
+        
+        uploadedFiles.push(savedFile);
+      }
+
+      const endTime = Date.now();
+      console.log(`⚡ Upload completed in ${endTime - startTime}ms for ${uploadedFiles.length} files`);
+      
+      // Return immediately if no auto-generation is requested
+      if (req.query.skipAutoGeneration === 'true') {
+        return res.status(201).json({ files: uploadedFiles });
+      }
+      
+      // Quick case study creation - return immediately with case study ID
+      const firstFile = uploadedFiles[0];
+      const quickTitle = firstFile?.originalName?.replace(/\.[^/.]+$/, "") || `Case Study - ${new Date().toLocaleDateString()}`;
+      
+      console.log(`🚀 Creating case study immediately with title: "${quickTitle}"`);
+      
+      // Create case study with minimal content first
+      const quickCaseStudy = await storage.createCaseStudy({
+        title: quickTitle,
+        author: "Processing...",
+        company: "Document Generated", 
+        date: new Date().toISOString(),
+        content: {
+          blocks: [{
+            id: `placeholder-${Date.now()}`,
+            type: 'text',
+            content: 'Processing your document... Content will appear here in a moment.',
+            styles: { fontSize: '16px', textAlign: 'center', color: '#666' }
+          }]
+        }
+      });
+      
+      // Associate files immediately
+      for (const file of uploadedFiles) {
+        await storage.updateUploadedFile(file.id, { caseStudyId: quickCaseStudy.id });
+      }
+      
+      console.log(`✅ QUICK CASE STUDY CREATED - ID: ${quickCaseStudy.id}`);
+      
+      // Send response immediately
+      const quickResponse = {
+        files: uploadedFiles,
+        caseStudy: {
+          id: quickCaseStudy.id,
+          title: quickCaseStudy.title,
+          autoGenerated: true
+        }
+      };
+      
+      console.log('📤 Preparing response:', JSON.stringify(quickResponse, null, 2));
+      res.status(201).json(quickResponse);
+      console.log('📤 Sent immediate response with case study ID:', quickCaseStudy.id);
+      
+      // ASYNC PROCESSING - Process content and images in background
+      setTimeout(async () => {
+        try {
+          console.log('🔄 Starting background processing for case study:', quickCaseStudy.id);
+          console.log(`📊 Processing files:`, uploadedFiles.map(f => ({ id: f.id, name: f.originalName })));
+          
+          // ADVANCED DOCUMENT PROCESSING
+          console.log('🚀 Processing documents with advanced processor...');
+        
+          // Import the advanced document processor
+        const { AdvancedDocumentProcessor } = await import('./advanced-document-processor');
+        const processor = new AdvancedDocumentProcessor();
+        
+        // Process all uploaded files
+        const processedDocuments: any[] = [];
+        for (const file of uploadedFiles) {
+          console.log(`📄 Processing: ${file.originalName}`);
+          const processed = await processor.processDocument(file.filePath, file.originalName);
+          processedDocuments.push(processed);
+        }
+
+        // Combine all extracted text content
+        const allTextBlocks = processedDocuments.flatMap(doc => doc.textContent);
+        const allImageBlocks = processedDocuments.flatMap(doc => doc.imageContent);
+        
+        console.log(`✅ Total extracted: ${allTextBlocks.length} text blocks, ${allImageBlocks.length} image blocks`);
+
+        // Store images and process with Vision API
+        const extractedImages = [];
+        const visionProcessedText: string[] = [];
+        
+        for (const imageBlock of allImageBlocks) { // Process ALL images
+          if (imageBlock.needsVision) {
+            console.log(`🔍 Processing image with Vision: ${imageBlock.source}`);
+            const visionText = await processor.processImageWithVision(imageBlock);
+            
+            // Store image data for database
+            extractedImages.push({
+              dataUrl: imageBlock.content,
+              description: visionText || 'Extracted image from document',
+              tags: ['extracted', imageBlock.extractionMethod],
+              source: imageBlock.source
+            });
+            
+            if (visionText && visionText.trim().length > 20) {
+              visionProcessedText.push(visionText.trim());
+            }
+          }
+        }
+
+        // CREATE BLOCK STRUCTURE (replacing 7-section approach)
+        const { createSimpleBlocks } = await import('./content-parser');
+        
+        // Combine all content into blocks
+        const allContent = [
+          ...allTextBlocks.map(block => ({
+            type: 'text',
+            content: block.content,
+            source: block.source,
+            extractionMethod: block.extractionMethod
+          })),
+          ...visionProcessedText.map((text, index) => ({
+            type: 'text', 
+            content: text,
+            source: `Vision Extracted ${index + 1}`,
+            extractionMethod: 'vision-extracted'
+          }))
+        ].filter(block => block.content && block.content.length > 20);
+
+        console.log(`📝 Creating ${allContent.length} text content sections + auto-inserted images for case study`);
+
+        // Convert content to block structure (including images)
+        const contentBlocks = [];
+        
+        // Add text blocks
+        allContent.forEach((content, index) => {
+          const textBlocks = createSimpleBlocks(content.content, index);
+          contentBlocks.push(...textBlocks);
+        });
+        
+        // Defer image insertion to speed up initial response
+        // Images will be added asynchronously after case study creation
+
+        // Get first file for title
+        const firstFile = uploadedFiles[0];
+        const title = firstFile?.originalName?.replace(/\.[^/.]+$/, "") || `Case Study - ${new Date().toLocaleDateString()}`;
+
+        console.log(`📝 Creating case study with title: "${title}"`);
+
+          // Update the existing case study with processed content
+          const updatedCaseStudy = await storage.updateCaseStudy(quickCaseStudy.id, {
+            title: title,
+            author: "Advanced Processor",
+            content: {
+              blocks: contentBlocks
+            }
+          });
+          
+          console.log(`✅ CASE STUDY UPDATED WITH CONTENT - ID: ${quickCaseStudy.id}`);
+        
+        // Connect already-extracted images to the case study
+        for (const file of uploadedFiles) {
+          // Get images that were already extracted and stored during upload
+          const existingImages = await storage.getExtractedImagesByFile(file.id);
+          
+          // Update existing images to associate with the new case study
+          for (const image of existingImages) {
+            try {
+              const { extractedImages: extractedImagesTable } = await import('@shared/schema');
+              const { eq } = await import('drizzle-orm');
+              await db.update(extractedImagesTable)
+                .set({ caseStudyId: quickCaseStudy.id })
+                .where(eq(extractedImagesTable.id, image.id));
+            } catch (updateError) {
+              console.error('Error associating existing image with case study:', updateError);
+            } finally {
+              console.log("Image association attempt completed");
+            }
+          }
+          
+          // Vision-extracted images are handled later in the async process
+          console.log(`🖼️ Associated ${existingImages.length} existing images for file: ${file.id}`);
+        }
+
+          // Now start async image extraction for uploaded files
+          const fileInfos = uploadedFiles.map(file => ({
+            path: file.filePath,
+            mimetype: file.fileType,
+            originalname: file.originalName,
+            fileId: file.id
+          }));
+          
+          // Extract images asynchronously
+          setTimeout(async () => {
+            try {
+              for (const fileInfo of fileInfos) {
+              try {
+                const { ImageExtractor } = await import('./image-extractor');
+                const imageExtractor = new ImageExtractor();
+                const extractedImages = await imageExtractor.extractImages(fileInfo.path, fileInfo.mimetype);
+                
+                console.log(`🖼️ Async image extraction completed for ${fileInfo.originalname}: ${extractedImages.length} images`);
+                
+                // Store extracted images
+                if (extractedImages && extractedImages.length > 0) {
+                  for (let i = 0; i < extractedImages.length; i++) {
+                    const image = extractedImages[i];
+                    try {
+                      await storage.createExtractedImage({
+                        fileId: fileInfo.fileId,
+                        caseStudyId: quickCaseStudy.id,
+                        imageData: image.data,
+                        format: image.format,
+                        pageNumber: image.page || image.slide || 1,
+                        analysis: image.analysis || null,
+                        tags: image.tags || ['extracted'],
+                        category: image.category || 'content',
+                        isUseful: image.isUseful !== false ? 'true' : 'false',
+                        businessRelevance: image.businessRelevance || 'medium',
+                        metadata: {
+                          width: image.width,
+                          height: image.height,
+                          index: image.index,
+                          extractionMethod: 'openai_vision_enhanced'
+                        }
+                      });
+                    } catch (imageError) {
+                      console.error('Error saving extracted image:', imageError);
+                    } finally {
+                      console.log("Image save attempt completed");
+                    }
+                  }
+                }
+              } catch (error) {
+                console.error('Async image extraction failed:', error);
+              } finally {
+                console.log("Async image extraction completed");
+              }
+            }
+            
+            // Start chunked progressive image integration 
+            console.log('🖼️ Starting chunked image integration for faster loading');
+            
+            // Progressive chunked image integration function
+            const integrateImagesInChunks = async (caseStudyId: number) => {
+              let processedImages = 0;
+              let chunkIndex = 0;
+              const CHUNK_SIZE = 8; // Process 8 images per chunk
+              const MAX_CHUNKS = 25; // Maximum 25 chunks (200 images)
+              
+              const processChunk = async () => {
+                try {
+                  // Get current available images
+                  const allImages = await storage.getExtractedImagesByCaseStudy(caseStudyId);
+                  
+                  if (allImages.length === 0) {
+                    console.log('ℹ️ No images available yet, checking again in 2 seconds...');
+                    return false; // No images yet, continue checking
+                  }
+                  
+                  // Get new images to process in this chunk
+                  const startIndex = processedImages;
+                  const endIndex = Math.min(startIndex + CHUNK_SIZE, allImages.length);
+                  const imagesToProcess = allImages.slice(startIndex, endIndex);
+                  
+                  if (imagesToProcess.length === 0) {
+                    console.log(`✅ Chunked integration complete: ${processedImages} total images integrated`);
+                    return true; // Done processing
+                  }
+                  
+                  console.log(`🖼️ Processing chunk ${chunkIndex + 1}: images ${startIndex + 1}-${endIndex} of ${allImages.length}`);
+                  
+                  // Get current case study content
+                  const currentCaseStudy = await storage.getCaseStudy(caseStudyId);
+                  if (!currentCaseStudy || !currentCaseStudy.content) return false;
+                  
+                  const currentContent = typeof currentCaseStudy.content === 'string' 
+                    ? JSON.parse(currentCaseStudy.content) 
+                    : currentCaseStudy.content;
+                  
+                  let currentBlocks = currentContent.blocks || [];
+                  
+                  // Add new images to content strategically
+                  imagesToProcess.forEach((image, index) => {
+                    const imageContent = image.dataUrl || 
+                      (image.imageData ? `data:image/${image.format || 'png'};base64,${image.imageData}` : null);
+                    
+                    if (imageContent) {
+                      const imageBlock = {
+                        id: `chunked-image-${Date.now()}-${chunkIndex}-${index}`,
+                        type: 'image',
+                        content: imageContent,
+                        styles: { 
+                          textAlign: 'center',
+                          marginTop: '20px',
+                          marginBottom: '20px'
+                        },
+                        metadata: {
+                          description: image.analysis || image.description || 'Extracted from document',
+                          source: 'chunked-integration',
+                          originalImageId: image.id,
+                          chunkIndex: chunkIndex,
+                          imageOrder: processedImages + index + 1,
+                          tags: image.tags || ['extracted', 'chunked']
+                        }
+                      };
+                      
+                      // Insert image at calculated position among text blocks
+                      const textBlocks = currentBlocks.filter(b => b.type === 'text' || b.type === 'heading');
+                      const targetTextBlockIndex = Math.min(
+                        Math.floor((processedImages + index) / 3), // Every 3 images per text section
+                        textBlocks.length - 1
+                      );
+                      
+                      // Find actual position in the blocks array
+                      let insertPosition = currentBlocks.length;
+                      if (targetTextBlockIndex >= 0 && targetTextBlockIndex < textBlocks.length) {
+                        const targetBlock = textBlocks[targetTextBlockIndex];
+                        insertPosition = currentBlocks.findIndex(b => b.id === targetBlock.id) + 1;
+                      }
+                      
+                      currentBlocks.splice(insertPosition, 0, imageBlock);
+                      processedImages++;
+                    }
+                  });
+                  
+                  // Update case study with new chunk
+                  await storage.updateCaseStudy(caseStudyId, {
+                    content: { 
+                      ...currentContent, 
+                      blocks: currentBlocks,
+                      lastChunkIntegration: new Date().toISOString(),
+                      chunksProcessed: chunkIndex + 1,
+                      totalImagesIntegrated: processedImages
+                    }
+                  });
+                  
+                  console.log(`✅ Chunk ${chunkIndex + 1} integrated: ${imagesToProcess.length} images (${processedImages} total)`);
+                  chunkIndex++;
+                  
+                  return false; // Continue processing more chunks
+                } catch (error) {
+                  console.error(`❌ Error processing chunk ${chunkIndex}:`, error);
+                  return true; // Stop on error
+                } finally {
+                  // Cleanup chunk processing
+                }
+              };
+              
+              // Start processing chunks with 2-second intervals
+              const chunkInterval = setInterval(async () => {
+                const shouldStop = await processChunk();
+                
+                if (shouldStop || chunkIndex >= MAX_CHUNKS) {
+                  clearInterval(chunkInterval);
+                  console.log(`🏁 Chunked integration finished: ${processedImages} images integrated in ${chunkIndex} chunks`);
+                }
+              }, 2000); // Process chunk every 2 seconds for faster loading
+              
+              // Process first chunk immediately
+              setTimeout(() => processChunk(), 1000);
+            };
+            
+            // Start chunked integration
+            setTimeout(() => integrateImagesInChunks(quickCaseStudy.id), 2000);
+            } catch (error) {
+              console.error("Async processing error:", error);
+            } finally {
+              console.log("Background processing completed");
+            }
+          }, 100); // Start background processing after response is sent
+    } catch (error) {
+      console.error("Upload error:", error);
+      res.status(500).json({ message: "Failed to upload files" });
+    } finally {
+      console.log("Upload processing completed");
+    }
+  });
+
+  // Associate files with a case study
+  app.patch("/api/uploads/:id/associate", async (req, res) => {
+    try {
+      const fileId = parseInt(req.params.id);
+      const { caseStudyId } = req.body;
+      
+      if (!caseStudyId) {
+        return res.status(400).json({ message: "Case study ID is required" });
+      }
+      
+      // Verify case study exists
+      const caseStudy = await storage.getCaseStudy(caseStudyId);
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+      
+      // Update file association
+      const updatedFile = await storage.updateUploadedFile(fileId, { caseStudyId });
+      if (!updatedFile) {
+        return res.status(404).json({ message: "File not found" });
+      }
+      
+      res.json(updatedFile);
+    } catch (error) {
+      console.error('Error associating file:', error);
+      res.status(500).json({ message: "Failed to associate file with case study" });
+    } finally {
+      console.log("File association with case study completed");
+    }
+  });
+
+  app.delete("/api/uploads/:id", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const file = await storage.getUploadedFile(id);
+      
+      if (!file) {
+        return res.status(404).json({ message: "File not found" });
+      }
+
+      // Delete physical file
+      if (file.filePath && fs.existsSync(file.filePath)) {
+        fs.unlinkSync(file.filePath);
+      }
+
+      const deleted = await storage.deleteUploadedFile(id);
+      if (deleted) {
+        res.json({ message: "File deleted successfully" });
+      } else {
+        res.status(500).json({ message: "Failed to delete file" });
+      }
+    } catch (error) {
+      res.status(500).json({ message: "Failed to delete file" });
+    } finally {
+      console.log("File deletion attempt completed");
+    }
+  });
+
+  // Advanced document processing endpoints
+  app.post("/api/process-document", upload.single('file'), async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ message: "No file provided" });
+      }
+
+      const processingResult = await processDocument(req.file.path, req.file.originalname, req.file.mimetype);
+      
+      // Clean up uploaded file
+      fs.unlinkSync(req.file.path);
+      
+      res.json(processingResult);
+    } catch (error) {
+      console.error("Document processing error:", error);
+      // Clean up file on error
+      if (req.file && fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+      res.status(500).json({ message: "Document processing failed", error: error instanceof Error ? error.message : String(error) });
+    } finally {
+      console.log("Document processing endpoint completed");
+    }
+  });
+
+  app.post("/api/generate-case-study", upload.single('file'), async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ message: "No file provided" });
+      }
+
+      let processingResult;
+      try {
+        processingResult = await processDocument(req.file.path, req.file.originalname, req.file.mimetype);
+      } catch (processingError) {
+        console.log('Document processing failed, using graceful fallback:', processingError);
+        // Graceful fallback for unsupported files
+        processingResult = {
+          text: `File "${req.file.originalname}" was uploaded but could not be automatically processed.
+
+This file appears to be in a format that requires manual content extraction. Please:
+1. Review the original document
+2. Copy relevant content manually
+3. Use the case study template below as a guide
+
+The system has created a structured case study template for you to work with.`,
+          metadata: {
+            fileName: req.file.originalname,
+            fileType: req.file.mimetype,
+            extractionMethod: 'fallback-manual-guidance',
+            characterCount: 0,
+            enhancementApplied: false
+          }
+        };
+      } finally {
+        console.log("Document processing attempt completed");
+      }
+      
+      const caseStudyStructure = await generateCaseStudyFromText(processingResult.text);
+      
+      // Clean up uploaded file
+      if (fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+      
+      res.json({
+        documentInfo: processingResult.metadata,
+        caseStudy: caseStudyStructure
+      });
+    } catch (error) {
+      console.error("Case study generation error:", error);
+      // Clean up file on error
+      if (req.file && fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+      res.status(500).json({ 
+        message: "Case study generation failed. Please try with a different file format or create a case study manually.", 
+        error: error instanceof Error ? error.message : String(error) 
+      });
+    } finally {
+      console.log("Case study generation endpoint completed");
+    }
+  });
+
+  app.post("/api/analyze-content", async (req, res) => {
+    try {
+      const { text } = req.body;
+      
+      if (!text || typeof text !== 'string') {
+        return res.status(400).json({ message: "Text content is required" });
+      }
+
+      const analysis = await analyzeDocumentContent(text);
+      res.json(analysis);
+    } catch (error) {
+      console.error("Content analysis error:", error);
+      res.status(500).json({ message: "Content analysis failed", error: error instanceof Error ? error.message : String(error) });
+    } finally {
+      console.log("Content analysis completed");
+    }
+  });
+
+  // Create case study from uploaded files
+  app.post("/api/case-studies/from-upload", async (req, res) => {
+    try {
+      const { fileIds, caseStudyData } = req.body;
+      
+      if (!fileIds || !Array.isArray(fileIds) || fileIds.length === 0) {
+        return res.status(400).json({ message: "File IDs are required" });
+      }
+
+      // Get uploaded files content
+      const files = await Promise.all(
+        fileIds.map(id => storage.getUploadedFile(parseInt(id)))
+      );
+
+      const validFiles = files.filter(f => f !== undefined);
+      if (validFiles.length === 0) {
+        return res.status(404).json({ message: "No valid files found" });
+      }
+
+      // Extract content from files that don't have extracted content yet
+      for (const file of validFiles) {
+        if (!file.extractedContent && file.filePath) {
+          const extractedContent = await extractContentFromFile(file.filePath, file.fileType);
+          // Update the file with extracted content
+          file.extractedContent = extractedContent;
+        }
+      }
+
+      // Default timeline stages for new case studies
+      const defaultTimelineStages = [
+        {
+          id: "discovery",
+          title: "Discovery & Research",
+          description: "Initial research, stakeholder interviews, and problem definition",
+          status: "in-progress",
+          startDate: new Date().toISOString().split('T')[0],
+          estimatedDuration: "5 days",
+          assignee: "Research Team",
+          deliverables: ["User interviews", "Market analysis", "Problem statement"]
+        },
+        {
+          id: "planning",
+          title: "Strategy & Planning",
+          description: "Define approach, create project roadmap, and set success metrics",
+          status: "pending",
+          estimatedDuration: "4 days",
+          assignee: "Strategy Team",
+          dependencies: ["discovery"],
+          deliverables: ["Project roadmap", "Success metrics", "Resource allocation"]
+        },
+        {
+          id: "design",
+          title: "Design & Prototyping",
+          description: "Create wireframes, prototypes, and design system components",
+          status: "pending",
+          estimatedDuration: "7 days",
+          assignee: "Design Team",
+          dependencies: ["planning"],
+          deliverables: ["Wireframes", "Prototype", "Design system"]
+        },
+        {
+          id: "development",
+          title: "Development & Implementation",
+          description: "Build core features, integrate systems, and conduct testing",
+          status: "pending",
+          estimatedDuration: "14 days",
+          assignee: "Development Team",
+          dependencies: ["design"],
+          deliverables: ["MVP", "Integration tests", "Documentation"]
+        },
+        {
+          id: "testing",
+          title: "Testing & Validation",
+          description: "User testing, performance optimization, and quality assurance",
+          status: "pending",
+          estimatedDuration: "5 days",
+          assignee: "QA Team",
+          dependencies: ["development"],
+          deliverables: ["Test results", "Performance report", "User feedback"]
+        },
+        {
+          id: "launch",
+          title: "Launch & Deployment",
+          description: "Final preparations, deployment, and go-live activities",
+          status: "pending",
+          estimatedDuration: "3 days",
+          assignee: "Operations Team",
+          dependencies: ["testing"],
+          deliverables: ["Production deployment", "Launch metrics", "Support documentation"]
+        },
+        {
+          id: "evaluation",
+          title: "Results & Evaluation",
+          description: "Measure outcomes, gather feedback, and document learnings",
+          status: "pending",
+          estimatedDuration: "7 days",
+          assignee: "Analytics Team",
+          dependencies: ["launch"],
+          deliverables: ["Results analysis", "ROI report", "Lessons learned"]
+        }
+      ];
+
+      // Combine extracted content from all files
+      const extractedTexts = validFiles
+        .map(f => f?.extractedContent)
+        .filter(content => content && content.trim().length > 0);
+      
+      const combinedContent = extractedTexts.length > 0 
+        ? extractedTexts.join('\n\n--- Document Separator ---\n\n')
+        : '';
+
+      // Create structured content based on extracted text
+      let initialContent = '';
+      if (combinedContent) {
+        // Use the first 500 characters as a preview
+        const preview = combinedContent.substring(0, 500);
+        initialContent = `
+          <h1>Case Study Title</h1>
+          <p><em>Edit this title and content based on your extracted document content.</em></p>
+          
+          <h2>Problem / Objective</h2>
+          <p class="text-gray-400">Content extracted from: ${validFiles.map(f => f?.originalName).join(', ')}</p>
+          <p>${preview}${combinedContent.length > 500 ? '...' : ''}</p>
+          
+          <h2>Constraints / Requirements</h2>
+          <p class="text-gray-400">Review the extracted content and add specific constraints and requirements...</p>
+          
+          <h2>Approach / Strategy</h2>
+          <p class="text-gray-400">Define your approach based on the uploaded documentation...</p>
+          
+          <h2>Solution</h2>
+          <p class="text-gray-400">Detail the solution outlined in your documents...</p>
+          
+          <h2>Implementation / Execution</h2>
+          <p class="text-gray-400">Describe implementation details from your uploaded materials...</p>
+          
+          <h2>Results / Impact</h2>
+          <p class="text-gray-400">Document the results and impact mentioned in your files...</p>
+          
+          <h2>Key Learnings / Next Steps</h2>
+          <p class="text-gray-400">Extract key learnings and next steps from your documentation...</p>
+        `;
+      } else {
+        // Fallback if no content could be extracted
+        initialContent = `
+          <h1>Case Study Title</h1>
+          
+          <h2>Problem / Objective</h2>
+          <p class="text-gray-400">Describe the problem you were trying to solve or the objective you were working towards...</p>
+          
+          <h2>Constraints / Requirements</h2>
+          <p class="text-gray-400">Outline any constraints, limitations, or specific requirements that shaped your approach...</p>
+          
+          <h2>Approach / Strategy</h2>
+          <p class="text-gray-400">Explain your overall approach and strategy for tackling the problem...</p>
+          
+          <h2>Solution</h2>
+          <p class="text-gray-400">Detail the solution you developed or implemented...</p>
+          
+          <h2>Implementation / Execution</h2>
+          <p class="text-gray-400">Describe how you executed the solution and any challenges faced during implementation...</p>
+          
+          <h2>Results / Impact</h2>
+          <p class="text-gray-400">Share the outcomes, results, and impact of your work...</p>
+          
+          <h2>Key Learnings / Next Steps</h2>
+          <p class="text-gray-400">Reflect on what you learned and outline potential next steps or recommendations...</p>
+        `;
+      }
+
+      // Create case study with extracted content and timeline
+      const finalCaseStudyData = {
+        title: req.body.title || 'Untitled Case Study',
+        author: req.body.author || 'Unknown Author',
+        company: req.body.company || 'Unknown Company',
+        date: new Date().toISOString().split('T')[0], // Add current date
+        content: initialContent,
+        timelineStages: [
+          {
+            id: "discovery",
+            title: "Discovery & Research", 
+            description: "Initial research, stakeholder interviews, and problem definition",
+            status: "in-progress",
+            startDate: new Date().toISOString().split('T')[0],
+            estimatedDuration: "5 days",
+            assignee: "Research Team",
+            deliverables: ["User interviews", "Market analysis", "Problem statement"]
+          }
+        ],
+        tags: req.body.tags || null,
+        category: req.body.category || null,
+        isArchived: "false"
+      };
+      
+      // Validate the data using the schema
+      const validatedData = insertCaseStudySchema.parse(finalCaseStudyData);
+      const caseStudy = await storage.createCaseStudy(validatedData);
+
+      // Associate files with the new case study
+      for (const file of validFiles) {
+        if (file?.id) {
+          await storage.updateFileAssociation(file.id, caseStudy.id);
+        }
+      }
+
+      res.status(201).json(caseStudy);
+    } catch (error) {
+      console.error("Create from upload error:", error);
+      res.status(500).json({ message: "Failed to create case study from uploads" });
+    } finally {
+      console.log("Case study creation from uploads completed");
+    }
+  });
+
+  // Timeline management routes
+  app.get("/api/case-studies/:id/timeline", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const caseStudy = await storage.getCaseStudy(id);
+      
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+
+      res.json(caseStudy.timelineStages || []);
+    } catch (error) {
+      res.status(500).json({ message: "Failed to fetch timeline" });
+    } finally {
+      console.log("Timeline fetch completed");
+    }
+  });
+
+  app.put("/api/case-studies/:id/timeline", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id);
+      const { timelineStages } = req.body;
+      
+      const caseStudy = await storage.updateCaseStudy(id, { timelineStages });
+      
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+
+      res.json(caseStudy);
+    } catch (error) {
+      res.status(500).json({ message: "Failed to update timeline" });
+    } finally {
+      console.log("Timeline update completed");
+    }
+  });
+
+  // Enhanced AI-powered case study generation
+  app.post("/api/case-studies/enhanced-from-upload", async (req, res) => {
+    try {
+      const { fileIds, title, author, company, tags, category } = req.body;
+      
+      if (!fileIds || !Array.isArray(fileIds) || fileIds.length === 0) {
+        return res.status(400).json({ message: "File IDs are required" });
+      }
+
+      // Check if GEMINI_API_KEY is available
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(400).json({ 
+          message: "Enhanced case study generation requires GEMINI_API_KEY to be configured" 
+        });
+      }
+
+      // Get files from storage
+      const validFiles = [];
+      for (const fileId of fileIds) {
+        const file = await storage.getUploadedFile(fileId);
+        if (file && file.filePath) {
+          validFiles.push(file);
+        }
+      }
+
+      if (validFiles.length === 0) {
+        return res.status(404).json({ message: "No valid files found" });
+      }
+
+      // Create the case study first
+      const caseStudyData = {
+        title: title || `Case Study from ${validFiles[0].originalName}`,
+        author: author || "AI Generated",
+        company: company || "Unknown Company",
+        date: new Date().toLocaleDateString(),
+        content: { sections: [] }, // Will be populated by enhanced generator
+        tags: tags || [],
+        category: category || "General"
+      };
+
+      const newCaseStudy = await storage.createCaseStudy(caseStudyData);
+
+      // Associate files with the newly created case study
+      for (const file of validFiles) {
+        await storage.updateUploadedFile(file.id, { caseStudyId: newCaseStudy.id });
+        
+        // Also associate any extracted images from this file with the case study
+        try {
+          const fileImages = await storage.getExtractedImagesByFile(file.id);
+          for (const image of fileImages) {
+            await db.update(extractedImages)
+              .set({ caseStudyId: newCaseStudy.id })
+              .where(eq(extractedImages.id, image.id));
+          }
+        } catch (imageError) {
+          console.error('Error associating images with case study:', imageError);
+        } finally {
+          console.log("Image association attempt completed");
+        }
+      }
+
+      // Import the enhanced generator dynamically
+      const { EnhancedCaseStudyGenerator } = await import('./enhanced-case-study-generator');
+      const generator = new EnhancedCaseStudyGenerator();
+      
+      // Extract file paths
+      const filePaths = validFiles.map(file => file.filePath);
+      
+      // Use the pre-extracted content from uploaded files instead of re-processing
+      const combinedContent = validFiles
+        .map(file => file.extractedContent)
+        .filter((content): content is string => content !== null && content !== undefined && content.trim().length > 0)
+        .join('\n\n');
+      
+      console.log('📄 Using pre-extracted content for enhanced case study. Total length:', combinedContent.length);
+      console.log('📄 Content preview:', combinedContent.substring(0, 300) + '...');
+      
+      // Generate enhanced case study using the extracted content
+      const enhancedData = await generator.generateFromExtractedContent(combinedContent, filePaths, validFiles[0].originalName);
+      
+      // Get extracted images from the database for these files
+      let allExtractedImages: any[] = [];
+      for (const file of validFiles) {
+        try {
+          const fileImages = await storage.getExtractedImagesByFile(file.id);
+          allExtractedImages = allExtractedImages.concat(fileImages);
+        } catch (error) {
+          console.error('Error getting images for file:', file.id, error);
+        } finally {
+          console.log("Image retrieval attempt completed");
+        }
+      }
+      
+      console.log(`🖼️ Found ${allExtractedImages.length} extracted images for auto-insertion`);
+      
+      // Auto-insert extracted images into the content sections
+      let challengeContent = enhancedData.problemObjective || '<p>Challenge description from document processing...</p>';
+      let approachContent = enhancedData.approachStrategy || '<p>Approach and strategy from document analysis...</p>';
+      let solutionContent = enhancedData.solution || '<p>Solution details from document processing...</p>';
+
+      // Distribute extracted images across the main content sections
+      if (allExtractedImages.length > 0) {
+        console.log(`🔄 Auto-inserting ${allExtractedImages.length} images into content sections`);
+        
+        // Filter and insert only relevant images
+        const relevantImages = allExtractedImages.filter((image, index) => {
+          // Construct proper dataUrl if missing
+          let imageDataUrl = image.dataUrl;
+          if (!imageDataUrl && image.imageData && image.format) {
+            imageDataUrl = `data:image/${image.format};base64,${image.imageData}`;
+          }
+          
+          // Skip if no valid image data
+          if (!imageDataUrl || imageDataUrl === 'undefined') {
+            console.log(`⚠️ Skipping image ${index} - no valid dataUrl`);
+            return false;
+          }
+          
+          // More permissive filtering - only exclude obvious non-content
+          const analysis = (image.analysis || '').toLowerCase();
+          const description = (image.description || '').toLowerCase();
+          
+          // Only exclude clearly non-content items (very strict filtering)
+          const excludePatterns = [
+            'watermark', 'social media icon', 'navigation button', 
+            'copyright notice', 'footer text', 'header logo only'
+          ];
+          
+          const shouldExclude = excludePatterns.some(pattern => 
+            analysis.includes(pattern) || description.includes(pattern)
+          );
+          
+          if (shouldExclude) {
+            console.log(`🚫 Filtering out non-content image: ${description.substring(0, 50)}...`);
+            return false;
+          }
+          
+          // Include most images by default - be very permissive
+          console.log(`✅ Image ${index}: ${description.substring(0, 50)}...`);
+          return true;
+        });
+        
+        console.log(`📊 Filtered from ${allExtractedImages.length} to ${relevantImages.length} relevant images`);
+        
+        // Distribute images strategically across sections based on content relevance
+        relevantImages.forEach((image, index) => {
+          let imageDataUrl = image.dataUrl;
+          if (!imageDataUrl && image.imageData && image.format) {
+            imageDataUrl = `data:image/${image.format};base64,${image.imageData}`;
+          }
+          
+          const imageHtml = `<img src="${imageDataUrl}" alt="${image.analysis || 'Document image'}" style="max-width: 100%; height: auto; margin: 16px 0; border-radius: 8px; display: block; cursor: move;" draggable="true" data-image-id="${image.id || index}" />`;
+          
+          // Smart distribution: place images within content paragraphs, not at the end
+          const analysis = (image.analysis || '').toLowerCase();
+          const description = (image.description || '').toLowerCase();
+          
+          // Determine best section based on image content
+          if (analysis.includes('problem') || analysis.includes('challenge') || analysis.includes('issue') || index < 3) {
+            // Insert image within the problem/challenge content
+            const paragraphs = challengeContent.split('\n\n');
+            const insertPoint = Math.min(1, paragraphs.length - 1);
+            paragraphs.splice(insertPoint, 0, imageHtml);
+            challengeContent = paragraphs.join('\n\n');
+          } else if (analysis.includes('solution') || analysis.includes('result') || analysis.includes('outcome') || index >= relevantImages.length - 3) {
+            // Insert image within the solution content
+            const paragraphs = solutionContent.split('\n\n');
+            const insertPoint = Math.min(1, paragraphs.length - 1);
+            paragraphs.splice(insertPoint, 0, imageHtml);
+            solutionContent = paragraphs.join('\n\n');
+          } else {
+            // Insert image within the approach content
+            const paragraphs = approachContent.split('\n\n');
+            const insertPoint = Math.min(1, paragraphs.length - 1);
+            paragraphs.splice(insertPoint, 0, imageHtml);
+            approachContent = paragraphs.join('\n\n');
+          }
+        });
+        
+        console.log('✅ Images successfully inserted into content sections');
+      } else {
+        console.log('⚠️ No images found for auto-insertion');
+      }
+
+      // Helper function to convert HTML content with images to blocks
+      const htmlToBlocks = (htmlContent: string, sectionId: string) => {
+        const blocks = [];
+        
+        // Split content by image tags to preserve structure
+        const parts = htmlContent.split(/<img[^>]*>/);
+        const imgMatches = htmlContent.match(/<img[^>]*>/g) || [];
+        
+        parts.forEach((textPart, index) => {
+          // Add text blocks for each paragraph
+          const paragraphs = textPart.split('\n\n').filter(p => p.trim());
+          paragraphs.forEach((para, paraIndex) => {
+            const cleanText = para.replace(/<[^>]*>/g, '').trim();
+            if (cleanText) {
+              blocks.push({
+                id: `text-${sectionId}-${index}-${paraIndex}-${Date.now()}`,
+                type: 'text',
+                content: cleanText
+              });
+            }
+          });
+          
+          // Add image block if there's a corresponding image
+          if (index < imgMatches.length) {
+            const imgTag = imgMatches[index];
+            const srcMatch = imgTag.match(/src="([^"]+)"/);
+            const altMatch = imgTag.match(/alt="([^"]+)"/);
+            const idMatch = imgTag.match(/data-image-id="([^"]+)"/);
+            
+            if (srcMatch && srcMatch[1]) {
+              blocks.push({
+                id: `image-${sectionId}-${index}-${Date.now()}`,
+                type: 'image',
+                content: srcMatch[1],
+                alt: altMatch ? altMatch[1] : 'Extracted image',
+                caption: altMatch ? altMatch[1] : ''
+              });
+            }
+          }
+        });
+        
+        return blocks;
+      };
+
+      // Convert to structured format with blocks
+      const structuredContent = {
+        sections: [
+          {
+            id: "problem",
+            title: "Problem / Objective",
+            content: JSON.stringify(htmlToBlocks(challengeContent, 'problem')),
+            type: "problem"
+          },
+          {
+            id: "constraints",
+            title: "Constraints / Requirements",
+            content: JSON.stringify(htmlToBlocks(
+              enhancedData.constraintsRequirements || 'Constraints and requirements to be added manually...',
+              'constraints'
+            )),
+            type: "constraints"
+          },
+          {
+            id: "approach",
+            title: "Approach / Strategy",
+            content: JSON.stringify(htmlToBlocks(approachContent, 'approach')),
+            type: "approach"
+          },
+          {
+            id: "solution",
+            title: "Solution",
+            content: JSON.stringify(htmlToBlocks(solutionContent, 'solution')),
+            type: "solution"
+          },
+          {
+            id: "implementation",
+            title: "Implementation / Execution",
+            content: JSON.stringify(htmlToBlocks(
+              enhancedData.implementationExecution || 'Implementation details to be added manually...',
+              'implementation'
+            )),
+            type: "implementation"
+          },
+          {
+            id: "results",
+            title: "Results / Impact",
+            content: JSON.stringify(htmlToBlocks(
+              enhancedData.resultsImpact || 'Results and impact metrics to be added manually...',
+              'results'
+            )),
+            type: "results"
+          },
+          {
+            id: "learnings",
+            title: "Key Learnings / Next Steps",
+            content: JSON.stringify(htmlToBlocks(
+              enhancedData.keyLearningsNextSteps || 'Key learnings and next steps to be documented manually...',
+              'learnings'
+            )),
+            type: "learnings"
+          }
+        ]
+      };
+
+      // Create case study with enhanced content
+      const finalCaseStudyData = {
+        title: title || enhancedData.title,
+        author: author || 'AI Generated',
+        company: company || 'Generated from Documents',
+        date: new Date().toISOString().split('T')[0],
+        content: structuredContent,
+        timelineStages: [
+          {
+            id: "discovery",
+            title: "Discovery & Research",
+            description: "AI-enhanced research and analysis phase",
+            status: "completed",
+            startDate: new Date().toISOString().split('T')[0],
+            estimatedDuration: "3 days",
+            assignee: "AI System",
+            deliverables: ["Enhanced content analysis", "Structured case study", "Executive summary"]
+          }
+        ],
+        tags: tags || null,
+        category: category || null,
+        isArchived: "false"
+      };
+      
+      const validatedData = insertCaseStudySchema.parse(finalCaseStudyData);
+      const caseStudy = await storage.createCaseStudy(validatedData);
+
+      // Associate files with the new case study
+      for (const file of validFiles) {
+        if (file?.id) {
+          await storage.updateFileAssociation(file.id, caseStudy.id);
+        }
+      }
+
+      // Associate extracted images with the new case study
+      for (const image of allExtractedImages) {
+        try {
+          // Update the image to also reference the case study
+          await db.update(extractedImages)
+            .set({ caseStudyId: caseStudy.id })
+            .where(eq(extractedImages.id, image.id));
+        } catch (error) {
+          console.error('Error associating image with case study:', error);
+        } finally {
+          console.log("Case study image association attempt completed");
+        }
+      }
+
+      // Automatically generate multiple output formats
+      console.log('🎯 Creating multiple output formats automatically...');
+      
+      // Create PowerPoint slides automatically
+      try {
+        const { AdvancedSlideGenerator } = await import('./advanced-slide-generator');
+        const slideGenerator = new AdvancedSlideGenerator();
+        
+        await slideGenerator.generateSlides(caseStudy.id, {
+          useAdvanced: true,
+          includeImages: true,
+          extractedImages: allExtractedImages
+        });
+        console.log('✅ PowerPoint slides created automatically');
+      } catch (error) {
+        console.log('⚠️ PowerPoint generation failed:', error);
+      } finally {
+        console.log("PowerPoint generation attempt completed");
+      }
+      
+      // Create additional format placeholders for LinkedIn, Email newsletter
+      const additionalFormats = [
+        {
+          type: 'linkedin',
+          name: 'LinkedIn Post',
+          content: `🎯 Case Study Spotlight: ${caseStudy.title}
+
+${enhancedData.executiveSummary?.substring(0, 200)}...
+
+Key Results:
+${enhancedData.resultsImpact?.substring(0, 150)}...
+
+#CaseStudy #BusinessTransformation #Innovation #Results`,
+          status: 'generated'
+        },
+        {
+          type: 'email',
+          name: 'Email Newsletter',
+          content: `${caseStudy.title} - New Case Study
+
+${enhancedData.executiveSummary}
+
+Read the full case study and see how we delivered measurable results.`,
+          status: 'generated'
+        },
+        {
+          type: 'html',
+          name: 'HTML Format',
+          content: `<h1>${caseStudy.title}</h1>
+<div class="executive-summary">
+  <h2>Executive Summary</h2>
+  <p>${enhancedData.executiveSummary}</p>
+</div>
+<div class="sections">
+  <section><h3>Problem/Objective</h3><p>${enhancedData.problemObjective}</p></section>
+  <section><h3>Solution</h3><p>${enhancedData.solution}</p></section>
+  <section><h3>Results</h3><p>${enhancedData.resultsImpact}</p></section>
+</div>`,
+          status: 'generated'
+        }
+      ];
+
+      // Return enhanced response with metadata and format info
+      res.status(201).json({
+        ...caseStudy,
+        enhancementMetadata: {
+          ...enhancedData.metadata,
+          formatsGenerated: ['powerpoint', 'linkedin', 'email', 'html'],
+          autoExtractedImages: allExtractedImages.length,
+          processingMethod: 'hybrid-ai'
+        },
+        additionalFormats
+      });
+    } catch (error) {
+      console.error("Enhanced case study creation error:", error);
+      res.status(500).json({ 
+        message: "Failed to create enhanced case study from uploads",
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    } finally {
+      console.log("Enhanced case study creation completed");
+    }
+  });
+
+  // AI-powered content suggestions
+  app.post("/api/case-studies/:id/suggestions", async (req, res) => {
+    try {
+      const { content, sectionType } = req.body;
+      
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(400).json({ 
+          message: "Content suggestions require GEMINI_API_KEY to be configured" 
+        });
+      }
+
+      const { EnhancedCaseStudyGenerator } = await import('./enhanced-case-study-generator');
+      const generator = new EnhancedCaseStudyGenerator();
+      
+      const suggestions = await generator.generateSectionSuggestions(content, sectionType);
+      
+      res.json({ suggestions });
+    } catch (error) {
+      console.error("Content suggestions error:", error);
+      res.status(500).json({ 
+        message: "Failed to generate content suggestions",
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    } finally {
+      console.log("Content suggestions completed");
+    }
+  });
+
+  // AI-powered content enhancement
+  app.post("/api/case-studies/:id/enhance-section", async (req, res) => {
+    try {
+      const { content, sectionType } = req.body;
+      
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(400).json({ 
+          message: "Content enhancement requires GEMINI_API_KEY to be configured" 
+        });
+      }
+
+      const { EnhancedCaseStudyGenerator } = await import('./enhanced-case-study-generator');
+      const generator = new EnhancedCaseStudyGenerator();
+      
+      const enhancedContent = await generator.enhanceSection(content, sectionType);
+      
+      res.json({ enhancedContent });
+    } catch (error) {
+      console.error("Content enhancement error:", error);
+      res.status(500).json({ 
+        message: "Failed to enhance content",
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    } finally {
+      console.log("Content enhancement completed");
+    }
+  });
+
+  // Get extracted images for a case study
+  app.get("/api/case-studies/:id/extracted-images", async (req, res) => {
+    try {
+      const caseStudyId = parseInt(req.params.id);
+      const caseStudy = await storage.getCaseStudy(caseStudyId);
+      
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+
+      // Get extracted images from database
+      const extractedImages = await storage.getExtractedImagesByCaseStudy(caseStudyId);
+      
+      // Also get images from associated files if case study has no direct images
+      let allImages = [...extractedImages];
+      if (allImages.length === 0) {
+        const associatedFiles = await storage.getUploadedFilesByCaseStudy(caseStudyId);
+        for (const file of associatedFiles) {
+          const fileImages = await storage.getExtractedImagesByFile(file.id);
+          allImages = [...allImages, ...fileImages];
+        }
+      }
+      
+      // Format images with data URLs
+      const formattedImages = allImages.map(image => ({
+        id: image.id,
+        dataUrl: `data:image/${image.format};base64,${image.imageData}`,
+        analysis: image.analysis,
+        pageNumber: image.pageNumber,
+        metadata: image.metadata
+      }));
+      
+      res.json(formattedImages);
+    } catch (error) {
+      console.error("Error fetching extracted images:", error);
+      res.status(500).json({ 
+        message: "Failed to fetch extracted images",
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    } finally {
+      console.log("Image fetch completed");
+    }
+  });
+
+  // Fix image integration for existing case studies
+  app.post('/api/case-studies/:id/fix-images', async (req, res) => {
+    try {
+      const caseStudyId = parseInt(req.params.id);
+      console.log(`🔧 Fixing image integration for case study ${caseStudyId}`);
+      
+      // Get existing images
+      const existingImages = await storage.getExtractedImagesByCaseStudy(caseStudyId);
+      
+      if (existingImages.length === 0) {
+        return res.json({ message: 'No images to fix', imagesFixed: 0 });
+      }
+      
+      // Get current case study content
+      const currentCaseStudy = await storage.getCaseStudy(caseStudyId);
+      if (!currentCaseStudy || !currentCaseStudy.content) {
+        return res.status(404).json({ error: 'Case study not found' });
+      }
+      
+      const currentContent = typeof currentCaseStudy.content === 'string' 
+        ? JSON.parse(currentCaseStudy.content) 
+        : currentCaseStudy.content;
+      
+      const currentBlocks = currentContent.blocks || [];
+      let fixedImages = 0;
+      
+      // Update existing image blocks with missing content
+      const fixedBlocks = currentBlocks.map(block => {
+        if (block.type === 'image' && !block.content && block.metadata?.originalImageId) {
+          const originalImage = existingImages.find(img => img.id === block.metadata.originalImageId);
+          if (originalImage) {
+            const imageContent = `data:image/${originalImage.format};base64,${originalImage.imageData}`;
+            fixedImages++;
+            return { ...block, content: imageContent };
+          }
+        }
+        return block;
+      });
+      
+      // Update case study with fixed content
+      await storage.updateCaseStudy(caseStudyId, {
+        content: { ...currentContent, blocks: fixedBlocks }
+      });
+      
+      console.log(`✅ Fixed ${fixedImages} image blocks in case study ${caseStudyId}`);
+      res.json({ message: `Fixed ${fixedImages} image blocks`, imagesFixed: fixedImages });
+      
+    } catch (error) {
+      console.error('Error fixing image integration:', error);
+      res.status(500).json({ error: 'Failed to fix image integration' });
+    } finally {
+      console.log('Image integration fix completed');
+    }
+  });
+
+  // Regenerate extracted images for a case study
+  app.post("/api/case-studies/:id/regenerate-images", async (req, res) => {
+    try {
+      const caseStudyId = parseInt(req.params.id);
+      const caseStudy = await storage.getCaseStudy(caseStudyId);
+      
+      if (!caseStudy) {
+        return res.status(404).json({ message: "Case study not found" });
+      }
+
+      // Find associated upload files
+      const uploads = await storage.getAllUploadedFiles();
+      const associatedFiles = uploads.filter(upload => 
+        upload.extractedContent && upload.extractedContent.length > 0
+      );
+
+      if (associatedFiles.length === 0) {
+        return res.status(404).json({ message: "No source files found for image regeneration" });
+      }
+
+      // Re-extract images using the improved processor
+      const { ImageProcessor } = await import('./image-processor');
+      const imageProcessor = new ImageProcessor();
+      
+      let allExtractedImages: any[] = [];
+      
+      for (const file of associatedFiles) {
+        if (file.fileName) {
+          const filePath = `./uploads/${file.fileName}`;
+          try {
+            const images = await imageProcessor.extractImagesFromDocument(filePath);
+            allExtractedImages = allExtractedImages.concat(images);
+          } catch (error) {
+            console.error(`Error re-extracting images from ${file.fileName}:`, error);
+          } finally {
+            console.log("Image re-extraction attempt completed");
+          }
+        }
+      }
+
+      // Update case study with newly extracted images
+      const currentContent = typeof caseStudy.content === 'string' 
+        ? caseStudy.content 
+        : JSON.stringify(caseStudy.content);
+
+      const updatedContent = {
+        ...(typeof caseStudy.content === 'object' ? caseStudy.content : {}),
+        extractedImages: allExtractedImages
+      };
+
+      await storage.updateCaseStudy(caseStudyId, {
+        content: updatedContent
+      });
+
+      res.json({ 
+        message: "Images regenerated successfully",
+        extractedImages: allExtractedImages,
+        count: allExtractedImages.length
+      });
+    } catch (error) {
+      console.error("Error regenerating images:", error);
+      res.status(500).json({ 
+        message: "Failed to regenerate images",
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    } finally {
+      console.log('Image regeneration completed');
+    }
+  });
+
+  // Generate slides endpoint using presentation-ai inspired features
+  app.post("/api/generate-slides", async (req, res) => {
+    try {
+      const { caseStudyId, title, content, template, theme, layout } = req.body;
+      
+      if (!process.env.OPENAI_API_KEY) {
+        return res.status(400).json({ 
+          message: "Slide generation requires OPENAI_API_KEY to be configured" 
+        });
+      }
+
+      // Get the case study and its images if caseStudyId is provided
+      let caseStudyData = null;
+      let extractedImages: any[] = [];
+      
+      if (caseStudyId) {
+        try {
+          caseStudyData = await storage.getCaseStudy(parseInt(caseStudyId));
+          if (caseStudyData) {
+            extractedImages = await storage.getExtractedImagesByCaseStudy(parseInt(caseStudyId));
+            console.log(`🖼️ Found ${extractedImages.length} images for slide generation`);
+          }
+        } catch (error) {
+          console.log('Warning: Could not fetch case study data for slides:', error);
+        } finally {
+          console.log("Case study data fetch attempt completed");
+        }
+      }
+
+      const { SlideGenerator } = await import('./slide-generator');
+      const generator = new SlideGenerator();
+      
+      // Use structured content if available
+      let processedContent = content;
+      if (caseStudyData?.content && typeof caseStudyData.content === 'object' && 'sections' in caseStudyData.content) {
+        processedContent = caseStudyData.content;
+        console.log('📑 Using structured content from case study for slide generation');
+      }
+      
+      // Default to minimal-focus template with 5 slides for dropdown
+      const finalTemplate = template || 'minimal-focus';
+      const presentation = await generator.generatePresentation(title, processedContent, theme, finalTemplate, extractedImages);
+      
+      res.json({
+        slides: presentation.slides,
+        metadata: presentation.metadata,
+        theme: presentation.theme,
+        imageCount: extractedImages.length
+      });
+    } catch (error) {
+      console.error("Slide generation error:", error);
+      res.status(500).json({ 
+        message: "Failed to generate slides",
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    } finally {
+      console.log('Advanced slide generation completed');
+    }
+  });
+
+  // Generate email newsletter endpoint
+  app.post("/api/generate-newsletter", async (req, res) => {
+    try {
+      const { caseStudyId, title, content } = req.body;
+      
+      if (!process.env.OPENAI_API_KEY) {
+        return res.status(400).json({ 
+          message: "Newsletter generation requires OPENAI_API_KEY to be configured" 
+        });
+      }
+
+      const sections = Array.isArray(content) ? content : [];
+      const contentText = sections.map(s => `${s.title}: ${s.content}`).join('\n\n');
+
+      const prompt = `Create an email newsletter from this case study content:
+
+Title: ${title}
+Content: ${contentText}
+
+Generate a professional email newsletter with:
+- Compelling subject line
+- Executive summary
+- Key highlights with bullet points
+- Call-to-action
+- Professional email formatting
+
+Return HTML format suitable for email clients.`;
+
+      const openai = new (await import('openai')).default({ apiKey: process.env.OPENAI_API_KEY });
+      const response = await openai.chat.completions.create({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: prompt }],
+      });
+
+      const newsletterHTML = response.choices[0].message.content;
+      
+      res.json({ html: newsletterHTML });
+    } catch (error) {
+      console.error("Newsletter generation error:", error);
+      res.status(500).json({ 
+        message: "Failed to generate newsletter",
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    } finally {
+      console.log('Newsletter generation completed');
+    }
+  });
+
+  // Generate LinkedIn post endpoint
+  app.post("/api/generate-linkedin-post", async (req, res) => {
+    try {
+      const { caseStudyId, title, content } = req.body;
+      
+      if (!process.env.OPENAI_API_KEY) {
+        return res.status(400).json({ 
+          message: "LinkedIn post generation requires OPENAI_API_KEY to be configured" 
+        });
+      }
+
+      const sections = Array.isArray(content) ? content : [];
+      const contentText = sections.map(s => `${s.title}: ${s.content}`).join('\n\n');
+
+      const prompt = `Create a LinkedIn post from this case study:
+
+Title: ${title}
+Content: ${contentText}
+
+Generate a professional LinkedIn post that:
+- Hooks readers in the first line
+- Summarizes key insights
+- Uses appropriate emojis and hashtags
+- Includes a call-to-action
+- Stays within 1300 characters
+- Uses LinkedIn best practices
+
+Make it engaging and professional.`;
+
+      const openai = new (await import('openai')).default({ apiKey: process.env.OPENAI_API_KEY });
+      const response = await openai.chat.completions.create({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: prompt }],
+      });
+
+      const linkedinPost = response.choices[0].message.content;
+      
+      res.json({ post: linkedinPost });
+    } catch (error) {
+      console.error("LinkedIn post generation error:", error);
+      res.status(500).json({ 
+        message: "Failed to generate LinkedIn post",
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    } finally {
+      console.log('LinkedIn post generation completed');
+    }
+  });
+
+  // AI Content Suggestions for Dynamic Assistant
+  app.post('/api/ai/content-suggestions', async (req, res) => {
+    try {
+      const { content, section, context } = req.body;
+      
+      if (!process.env.OPENAI_API_KEY) {
+        return res.status(500).json({ error: 'OpenAI API key not configured' });
+      }
+
+      // Initialize OpenAI with the newest model
+      const openai = new (await import('openai')).default({
+        apiKey: process.env.OPENAI_API_KEY,
+      });
+
+      // Truncate content to avoid token limits
+      const truncatedContent = content.length > 2000 ? content.substring(0, 2000) + "..." : content;
+      const truncatedContext = context?.length > 500 ? context.substring(0, 500) + "..." : context;
+
+      const prompt = `You are an AI writing assistant for case studies. Based on the following content and section, provide 4 specific, actionable suggestions to improve the content.
+
+Content: ${truncatedContent}
+Section: ${section}
+User Context: ${truncatedContext || "No additional context"}
+
+Provide suggestions that are:
+1. Specific and actionable
+2. Relevant to the section type
+3. Based on the existing content
+4. Focused on improving clarity, impact, or completeness
+
+Respond with a JSON object containing an array of suggestions, each with an "id", "text", "category", and "icon" field.`;
+
+      const response = await openai.chat.completions.create({
+        model: "gpt-4o", // the newest OpenAI model is "gpt-4o" which was released May 13, 2024. do not change this unless explicitly requested by the user
+        messages: [{ role: "user", content: prompt }],
+        response_format: { type: "json_object" },
+        max_tokens: 800,
+      });
+
+      const result = JSON.parse(response.choices[0].message.content || '{"suggestions": []}');
+      res.json(result);
+    } catch (error) {
+      console.error('Error generating content suggestions:', error);
+      res.status(500).json({ error: 'Failed to generate suggestions' });
+    } finally {
+      console.log('Content suggestions generation completed');
+    }
+  });
+
+  app.post('/api/ai/apply-suggestion', async (req, res) => {
+    try {
+      const { content, suggestion, section, userContext } = req.body;
+      
+      if (!process.env.OPENAI_API_KEY) {
+        return res.status(500).json({ error: 'OpenAI API key not configured' });
+      }
+
+      // Initialize OpenAI with the newest model
+      const openai = new (await import('openai')).default({
+        apiKey: process.env.OPENAI_API_KEY,
+      });
+
+      // Truncate content to avoid token limits
+      const truncatedContent = content.length > 2000 ? content.substring(0, 2000) + "..." : content;
+      const truncatedContext = userContext?.length > 500 ? userContext.substring(0, 500) + "..." : userContext;
+
+      const prompt = `You are an AI writing assistant. Apply the following suggestion to improve the content while maintaining the original tone and style.
+
+Original Content: ${truncatedContent}
+Suggestion to Apply: ${suggestion}
+Section: ${section}
+User Context: ${truncatedContext || "No additional context"}
+
+Provide the enhanced content that incorporates the suggestion. Return only the improved content without any additional formatting or explanation.`;
+
+      const response = await openai.chat.completions.create({
+        model: "gpt-4o", // the newest OpenAI model is "gpt-4o" which was released May 13, 2024. do not change this unless explicitly requested by the user
+        messages: [{ role: "user", content: prompt }],
+        max_tokens: 1000,
+      });
+
+      const enhancedContent = response.choices[0].message.content || content;
+      res.json({ enhancedContent });
+    } catch (error) {
+      console.error('Error applying suggestion:', error);
+      res.status(500).json({ error: 'Failed to apply suggestion' });
+    } finally {
+      console.log('Suggestion application completed');
+    }
+  });
+
+  // Register AI content routes
+  app.use("/api/ai", aiContentRoutes);
+
+  // Thumbnail generation routes
+  app.post('/api/case-studies/:id/generate-thumbnail', async (req, res) => {
+    try {
+      const { thumbnailGenerator } = await import('./thumbnail-generator');
+      const caseStudyId = parseInt(req.params.id);
+      
+      if (isNaN(caseStudyId)) {
+        return res.status(400).json({ error: 'Invalid case study ID' });
+      }
+
+      console.log(`📡 API: Generating thumbnail for case study ${caseStudyId}`);
+      const thumbnail = await thumbnailGenerator.generateCaseStudyThumbnail(caseStudyId);
+      
+      if (thumbnail) {
+        res.json({ thumbnail });
+      } else {
+        res.status(500).json({ error: 'Failed to generate thumbnail' });
+      }
+    } catch (error) {
+      console.error('Error in thumbnail generation API:', error);
+      res.status(500).json({ error: 'Internal server error' });
+    } finally {
+      console.log('Thumbnail API processing completed');
+    }
+  });
+
+  app.post('/api/case-studies/generate-all-thumbnails', async (req, res) => {
+    try {
+      const { thumbnailGenerator } = await import('./thumbnail-generator');
+      console.log('📡 API: Starting bulk thumbnail generation');
+      await thumbnailGenerator.updateAllCaseStudyThumbnails();
+      res.json({ message: 'Thumbnail generation completed successfully' });
+    } catch (error) {
+      console.error('Error in bulk thumbnail generation:', error);
+      res.status(500).json({ error: 'Failed to generate thumbnails' });
+    } finally {
+      console.log('Bulk thumbnail generation completed');
+    }
+  });
+
+  /**
+   * Check if content shows signs of corruption (final safety check)
+   */
+  function isContentCorrupted(content: string): boolean {
+    if (!content || content.length < 50) return false;
+    
+    // Known corruption patterns from PDF extraction failures
+    const corruptionPatterns = [
+      'tsndvd2', 'DAGuU', 'BABmxdu0nAQ', '$ u}', 'dck &', 
+      'D:20250727', 'Canva Canva', '+w_ _^', 'loH S >h',
+      'N? fL #S d FG', 'gB `~ d 7i', 'ZOAYX B@', '=O=(K :M'
+    ];
+    
+    // Check for corruption patterns
+    const hasPatterns = corruptionPatterns.some(pattern => content.includes(pattern));
+    
+    // Calculate ratios of problematic characters
+    const specialCharRatio = (content.match(/[\$\{\}\[\]\\~\|`\^%#@&=<>]/g) || []).length / content.length;
+    const singleCharWordRatio = (content.match(/\b[a-zA-Z]\b/g) || []).length / content.length;
+    const nonAlphaNumRatio = (content.match(/[^\w\s\.\,\!\?\;\:\-\(\)]/g) || []).length / content.length;
+    
+    // More aggressive detection - if any corruption patterns or high ratios
+    return hasPatterns || specialCharRatio > 0.05 || singleCharWordRatio > 0.1 || nonAlphaNumRatio > 0.2;
+  }
+
+    const httpServer = createServer(app);
+    return httpServer;
+  } catch (error) {
+    console.error('Error in registerRoutes:', error);
+    throw error;
+  } finally {
+    console.log('Routes registration completed');
+  }
+}
+
+)))}
